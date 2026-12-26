@@ -148,7 +148,8 @@ val runCoach = koogCompose<RunState> {
         }
     }
 
-    initialState { RunState(userName = "brian") }
+    // The serializer lets the session save this state, so it survives a restart
+    initialState(RunState.serializer()) { RunState(userName = "brian") }
 
     phases {
         phase("ready", initial = true) {
@@ -186,14 +187,19 @@ fun RunScreen(definition: KoogDefinition<RunState> = koogCompose { ... }) {
     val session = rememberPhaseSession(definition) {
         sessionId = "run_brian"
     }
-    val runState by session.appState.collectAsState()
+    val runState by requireNotNull(session.appState).collectAsState()
 
     if (runState.isRunning) {
         Text("Running — ${runState.distanceKm} km")
     }
 
-    Scaffold(bottomBar = { ChatInputBar(rememberChatState(session)) }) { padding ->
-        ChatMessageList(rememberChatState(session), modifier = Modifier.padding(padding))
+    val chatState = rememberChatState(session, session.context)
+
+    // Asks the user before a SENSITIVE or CRITICAL tool runs. Without it, those tools wait forever.
+    ConfirmationObserver(chatState, rememberDialogConfirmationHandler())
+
+    Scaffold(bottomBar = { ChatInputBar(chatState) }) { padding ->
+        ChatMessageList(chatState, modifier = Modifier.padding(padding))
     }
 }
 ```
@@ -208,7 +214,7 @@ class RunViewModel(context: KoogComposeContext<RunState>, executor: PromptExecut
     }
 
     val responseStream = session.responseStream  // Flow<String> — tokens as they arrive
-    val runState       = session.appState        // StateFlow<RunState>
+    val runState       = session.appState        // StateFlow<RunState>?, null without an initialState
 }
 ```
 
@@ -270,6 +276,17 @@ Tool executes
           → Compose UI recomposes automatically
 ```
 
+Inside `koogCompose { }`, `stateStore` is the store that `initialState` created, so call `initialState` before `phases`. If something outside the agent needs the same state, create the store yourself and pass it in:
+
+```kotlin
+val stateStore = KoogStateStore(RunState(userName = "brian"))
+
+val runCoach = koogCompose<RunState> {
+    initialState(stateStore)   // not initialState { stateStore.current }, which makes a copy
+    // ...
+}
+```
+
 ### Writing a tool
 
 ```kotlin
@@ -315,6 +332,24 @@ val displayText by remember {
         viewModel.responseStream.runningFold("") { acc, token -> acc + token }
     }
 }.collectAsState(initial = "")
+```
+
+`events` reports everything else that happens in a session, in order: turns, tool calls, approvals, phase changes and failures.
+
+```kotlin
+viewModel.session.events.collect { event ->
+    if (event is KoogEvent.ToolExecutionCompleted) log("${event.toolName} finished")
+}
+```
+
+### Stopping a turn
+
+`session.cancel()` stops the current turn, including a tool that is running or waiting for approval, and drops the messages queued behind it. The agent still remembers what was said and done until then.
+
+A turn also ends with an error once it has taken `maxAgentIterations` steps (50 by default). Entering a phase, calling the model and running its tools each count, so one tool call takes about four steps. Raise the limit for agents that work through long jobs:
+
+```kotlin
+config { maxAgentIterations = 200 }
 ```
 
 ### Generative UI layout
@@ -507,35 +542,44 @@ Drop in Room-backed persistence by passing a custom `store`:
 val session = phaseSession(context, executor) {
     sessionId = "run_brian"
     scope = viewModelScope
-    store = RoomSessionStore(db.sessionDao())  // ← Room backend
+    store = KoogRoomSession.create<RunState>(getDatabaseBuilder(androidContext))  // ← Room backend
 }
 ```
+
+A new session with the same `sessionId` continues where the last one stopped, with its messages and its phase. The app state is saved too if you gave `initialState` a serializer:
+
+```kotlin
+initialState(RunState.serializer()) { RunState(userName = "brian") }
+```
+
+The history is saved before every request to the model, so if the app is killed halfway through a turn, the agent still knows which tools it already ran.
 
 Or implement `SessionStore` directly to use any backend (Redis, SQLite, custom).
 
 ### State migration
 
-When your app state evolves, increment the schema version and define upgrade paths. Migrations are **chained** — if a user skips versions, all intermediate steps run automatically:
+When your app state evolves, increment the schema version and define how to upgrade. `migrate` is called once, with the version that the state was saved with, and must return the current version. Apply the steps one after another, so that users who skip a version get all of them:
 
 ```kotlin
 val migration = object : StateMigration<AppState> {
     override val schemaVersion = 3
     override suspend fun migrate(json: JsonObject, fromVersion: Int): JsonObject {
-        return when (fromVersion) {
-            // v1 → v2: add themeMode field
-            1    -> json + ("themeMode" to JsonPrimitive("System"))
-            // v2 → v3: rename "userName" → "userDisplayName"
-            2    -> (json.toMutableMap() as MutableMap<String, JsonElement>).apply {
-                val userName = remove("userName")
-                if (userName != null) put("userDisplayName", userName)
-            }.let { JsonObject(it) }
-            else -> json
-        }
+        val fields = json.toMutableMap()
+        // v1 → v2: add themeMode field
+        if (fromVersion < 2) fields["themeMode"] = JsonPrimitive("System")
+        // v2 → v3: rename "userName" → "userDisplayName"
+        if (fromVersion < 3) fields.remove("userName")?.let { fields["userDisplayName"] = it }
+        return JsonObject(fields)
     }
+
+    override fun decodeMigrated(json: JsonObject): AppState =
+        Json.decodeFromJsonElement(AppState.serializer(), json)
 }
+
+initialState(AppState.serializer(), migration) { AppState() }
 ```
 
-**Quick migrations** (no explicit handler needed): added fields with defaults and removed fields are handled automatically — use `ignoreUnknownKeys` + `coerceInputValues` in your serializer. **Explicit migrations** are only needed for renamed fields, retyped fields, or complex transformations.
+**Quick migrations** (no explicit handler needed): added fields with defaults and removed fields are handled automatically. **Explicit migrations** are only needed for renamed fields, retyped fields, or complex transformations.
 
 ---
 
@@ -561,7 +605,7 @@ class MyViewModel(context: KoogComposeContext<MyState>, executor: PromptExecutor
     val session = phaseSession(context, executor) {
         sessionId = "my_session"
         scope = viewModelScope
-        store = RoomSessionStore(db.sessionDao())  // optional
+        store = KoogRoomSession.create<MyState>(getDatabaseBuilder(androidContext))  // optional
     }
 }
 ```

@@ -194,6 +194,8 @@ fun buildTripPlannerContext(
             use(providerConfig)
         }
 
+        initialState(stateStore)
+
         config {
             guardrails {
                 rateLimit("AddItineraryItem", max = 30, per = 1.minutes)

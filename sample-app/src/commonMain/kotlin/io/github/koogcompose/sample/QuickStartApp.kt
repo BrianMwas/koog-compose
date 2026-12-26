@@ -112,7 +112,7 @@ suspend fun createQuickStartSession(
             use(providerConfig)
         }
 
-        initialState { stateStore.current }
+        initialState(stateStore)
 
         phases {
             // Phase 1: Greet

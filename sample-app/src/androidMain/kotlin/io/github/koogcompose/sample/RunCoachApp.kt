@@ -190,7 +190,7 @@ fun buildRunCoachContext(
             use(providerConfig)
         }
 
-        initialState { stateStore.current }
+        initialState(stateStore)
 
         phases {
             phase("ready", initial = true) {

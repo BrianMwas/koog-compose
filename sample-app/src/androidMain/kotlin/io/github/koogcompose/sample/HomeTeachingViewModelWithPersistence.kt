@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 
 /**
  * Enhanced HomeTeachingViewModel with session persistence support.
@@ -100,24 +99,10 @@ class HomeTeachingViewModelWithPersistence(
     fun resumeSession(sessionId: String) {
         viewModelScope.launch {
             try {
-                // Load the persisted session data
-                val loadedSession = persistenceManager.sessionStore.load(sessionId)
-                if (loadedSession != null) {
+                if (persistenceManager.sessionStore.exists(sessionId)) {
                     _currentSessionId.value = sessionId
 
-                    // Reconstruct the state from JSON
-                    val restoredState = if (loadedSession.serializedState != null) {
-                        try {
-                            Json.decodeFromString<TeachingState>(loadedSession.serializedState!!)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                            TeachingState()
-                        }
-                    } else {
-                        TeachingState()
-                    }
-
-                    val stateStore = KoogStateStore(restoredState)
+                    val stateStore = KoogStateStore(TeachingState())
                     val agentDef = buildTeachingContextWithPersistence(
                         stateStore = stateStore,
                         activityResults = KoogActivityResultRegistry(androidContext),
@@ -127,8 +112,7 @@ class HomeTeachingViewModelWithPersistence(
                     val ctx = agentDef as KoogComposeContext<TeachingState>
                     val exec = agentDef.createExecutor()
 
-                    // Create new session with persisted store
-                    // This will allow future saves to go back to the database
+                    // Restores the messages, the phase and the state saved under this ID
                     val resumedSession = PhaseSession(
                         context = ctx,
                         executor = exec,

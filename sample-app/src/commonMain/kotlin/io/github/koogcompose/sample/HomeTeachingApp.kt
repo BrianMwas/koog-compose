@@ -153,6 +153,8 @@ fun buildTeachingContext(
             use(providerConfig)
         }
 
+        initialState(stateStore, TeachingState.serializer())
+
         // Child-safe content filtering
         config {
             guardrails {
