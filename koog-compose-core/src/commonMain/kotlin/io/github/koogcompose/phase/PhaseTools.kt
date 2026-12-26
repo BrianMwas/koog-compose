@@ -12,12 +12,13 @@ import ai.koog.agents.core.tools.ToolRegistry as KoogToolRegistry
  *
  * @param name The phase name, or the qualified step name for a subphase.
  * @param phaseName The top-level phase this belongs to.
+ * @param instructions Read on entry, because they can depend on app state.
  * @param tools The tools the model is offered, including the ones that trigger [transitions].
  */
 internal class PhaseScope(
     val name: String,
     val phaseName: String,
-    val instructions: List<String>,
+    val instructions: () -> List<String>,
     val tools: List<SecureTool>,
     val transitions: List<PhaseTransition>,
     val runsToolsInParallel: Boolean = false,
@@ -39,7 +40,7 @@ internal fun Phase.toScopes(globalTools: List<SecureTool>): List<PhaseScope> {
     ) = PhaseScope(
         name = name,
         phaseName = this.name,
-        instructions = (listOf(this) + parts).map { it.resolvedInstructions.trim() }.filter { it.isNotEmpty() },
+        instructions = { (listOf(this) + parts).map { it.currentInstructions().trim() } },
         tools = (ownTools + parts.flatMap { it.toolRegistry.all } + transitions.map { it.toTool() })
             .distinctBy { it.name },
         transitions = transitions,

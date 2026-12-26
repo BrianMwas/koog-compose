@@ -363,9 +363,8 @@ public data class KoogComposeContext<S>(
 
             if (phase != null) {
                 add("CURRENT PHASE: ${phase.name}")
-                if (phase.resolvedInstructions.isNotBlank()) {
-                    add(phase.resolvedInstructions.trim())
-                }
+                val instructions = phase.currentInstructions().trim()
+                if (instructions.isNotEmpty()) add(instructions)
             }
 
             // Evaluate contextual instruction conditions against current runtime state.

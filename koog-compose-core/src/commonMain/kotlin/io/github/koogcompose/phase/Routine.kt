@@ -48,7 +48,7 @@ public class KoogRoutine(
 
         // Use initial phase instructions if phases exist,
         // otherwise fall back to global instructions.
-        val systemPrompt = context.phaseRegistry.initialPhase?.resolvedInstructions
+        val systemPrompt = context.phaseRegistry.initialPhase?.currentInstructions()
             ?: context.resolveEffectiveInstructions()
 
         val agentConfig = AIAgentConfig(

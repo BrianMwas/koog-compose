@@ -141,10 +141,11 @@ public class FakePromptExecutor internal constructor(
 
         recordToolResults(prompt)
 
-        // koog 1.0.0 appends tool results as Message.User messages carrying only a
-        // MessagePart.Tool.Result. Skip those and match the last *text* user message.
+        // koog 1.0.0 also puts tool results in Message.User messages. Skip those, and match the last
+        // thing that the user wrote.
         val latestUserMessage = prompt.messages
-            .lastOrNull { message -> message is Message.User && message.parts.any { it is MessagePart.Text } }
+            .filterIsInstance<Message.User>()
+            .lastOrNull { message -> message.parts.any { it is MessagePart.Text && it.toToolResult() == null } }
             ?.textContent()
         val active = if (activeRule != null && activeRule?.remainingSteps?.isNotEmpty() == true) {
             val currentRule = requireNotNull(activeRule)
@@ -228,8 +229,15 @@ public class FakePromptExecutor internal constructor(
     private fun recordToolResults(prompt: Prompt): Unit {
         // koog 1.0.0: tool results are MessagePart.Tool.Result parts inside messages.
         val toolResultsInPrompt = prompt.messages
+            .filterIsInstance<Message.User>()
             .flatMap { message -> message.parts }
-            .filterIsInstance<MessagePart.Tool.Result>()
+            .mapNotNull { part ->
+                when (part) {
+                    is MessagePart.Tool.Result -> part
+                    is MessagePart.Text -> part.toToolResult()
+                    else -> null
+                }
+            }
         if (toolResultsInPrompt.size <= observedToolResultCount) {
             return
         }
@@ -352,6 +360,25 @@ private data class ToolResultFlags(
     val denied: Boolean,
     val failed: Boolean
 )
+
+/**
+ * After a phase change, koog replaces the results of tools that the new phase doesn't have with text:
+ * `{"tool_call_id": …, "tool_name": …, "tool_result": …}`. This reads them back, and returns null for
+ * any other text.
+ */
+private fun MessagePart.Text.toToolResult(): MessagePart.Tool.Result? {
+    if ("tool_result" !in text) return null
+    val fields = try {
+        fakePromptExecutorJson.parseToJsonElement(text) as? JsonObject
+    } catch (_: Exception) {
+        null
+    } ?: return null
+    return MessagePart.Tool.Result(
+        id = fields["tool_call_id"]?.jsonPrimitive?.contentOrNull,
+        tool = fields["tool_name"]?.jsonPrimitive?.contentOrNull ?: return null,
+        output = fields["tool_result"]?.jsonPrimitive?.contentOrNull ?: return null,
+    )
+}
 
 private fun parseToolResultFlags(content: String): ToolResultFlags {
     val parsedStatus = try {

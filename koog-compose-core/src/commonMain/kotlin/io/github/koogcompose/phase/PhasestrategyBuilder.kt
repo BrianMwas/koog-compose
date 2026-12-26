@@ -205,7 +205,7 @@ internal class PhaseStrategyBuilder(
     private fun instructionsFor(scope: PhaseScope): String = buildList {
         add(context.promptStack.resolve().trim())
         add("CURRENT PHASE: ${scope.name}")
-        addAll(scope.instructions)
+        addAll(scope.instructions())
         context.contextualInstructions.forEach { instruction ->
             val applies = when (val condition = instruction.condition) {
                 is ContextCondition.Always -> true

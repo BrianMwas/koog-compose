@@ -565,6 +565,46 @@ class PhaseSessionTest {
     }
 
     @Test
+    fun `instructions show the state at the moment the phase is entered`() = runtimeTest {
+        val stateStore = KoogStateStore(Counter())
+        val context = testContext(state = { initialState(stateStore) }) {
+            phase("count", initial = true) {
+                instructions { "Counted ${stateStore.current.count} so far. Use [Count]." }
+                tool(CountTool(stateStore))
+                onCondition("counted", "report")
+            }
+            phase("report") { instructions { "Report the count of ${stateStore.current.count}." } }
+        }
+        val model = ScriptedModel {
+            when (it.index) {
+                0 -> call("Count")
+                1 -> call("transition_to_report")
+                else -> say("Done.")
+            }
+        }
+        val session = session(context, model)
+
+        session.turn { send("Count once") }
+
+        assertTrue("Counted 0 so far." in model.requests.first().instructions)
+        assertTrue("[SAFE]" in model.requests.first().instructions, "The tool reference should be expanded")
+        assertTrue("Report the count of 1." in model.requests.last().instructions)
+    }
+
+    @Test
+    fun `brackets in app data are not mistaken for a tool`() = runtimeTest {
+        var note = "nothing"
+        val model = ScriptedModel { say("Noted.") }
+        val session = session(testContext { phase("main", initial = true) { instructions { "Note: $note" } } }, model)
+        note = "[Urgent] call Ana"
+
+        session.turn { send("What's my note?") }
+
+        assertEquals("Noted.", session.lastResponse.value)
+        assertTrue("Note: [Urgent] call Ana" in model.requests.single().instructions)
+    }
+
+    @Test
     fun `using the state before it is set explains what is missing`() {
         val error = assertFailsWith<IllegalStateException> {
             koogCompose<Counter> {
