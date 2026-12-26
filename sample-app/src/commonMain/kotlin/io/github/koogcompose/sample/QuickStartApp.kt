@@ -135,6 +135,7 @@ suspend fun createQuickStartSession(
                 }
                 tool(updateName)
                 tool(recordConcept)
+                onCondition("you know the student's name and what they want to learn", "teach")
             }
 
             // Phase 2: Teach
@@ -150,6 +151,7 @@ suspend fun createQuickStartSession(
                     """.trimIndent()
                 }
                 tool(recordConcept)
+                onCondition("the student wants to stop for today", "done")
             }
 
             // Phase 3: Done
@@ -164,6 +166,7 @@ suspend fun createQuickStartSession(
                     Say goodbye and offer to help them learn more another time.
                     """.trimIndent()
                 }
+                onCondition("the student wants to learn something else", "teach")
             }
         }
     } as KoogComposeContext<QuickStartState>

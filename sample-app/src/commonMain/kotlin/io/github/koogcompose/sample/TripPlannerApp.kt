@@ -221,6 +221,7 @@ fun buildTripPlannerContext(
                     """.trimIndent()
                 }
                 tool(setTripDetails)
+                onCondition("the destination, dates and budget are recorded", "itinerary")
             }
 
             // Phase 2: Build the itinerary
@@ -244,6 +245,7 @@ fun buildTripPlannerContext(
                 }
                 tool(addItem)
                 tool(removeItem)
+                onCondition("the traveler is happy with the plan", "booking")
             }
 
             // Phase 3: Confirm and book

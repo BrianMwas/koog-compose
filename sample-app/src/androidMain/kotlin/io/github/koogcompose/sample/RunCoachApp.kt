@@ -204,6 +204,7 @@ fun buildRunCoachContext(
                 }
                 tool(getLocation)
                 tool(recordRunStart)
+                onCondition("the run has started", "running")
             }
 
             phase("running") {
@@ -220,6 +221,7 @@ fun buildRunCoachContext(
                 }
                 tool(startCheckIn)
                 tool(finishRun)
+                onCondition("the run is finished", "finished")
             }
 
             phase("finished") {

@@ -184,6 +184,7 @@ fun buildTeachingContext(
                     """.trimIndent()
                 }
                 tool(recordConcept)
+                onCondition("you know the student's name and subject", "assess")
             }
 
             // Phase 2: Assess current understanding
@@ -203,6 +204,7 @@ fun buildTeachingContext(
                 }
                 tool(trackProgress)
                 tool(adjustDifficulty)
+                onCondition("the student has answered 2-3 questions", "teach")
             }
 
             // Phase 3: Teach new concepts
@@ -221,6 +223,7 @@ fun buildTeachingContext(
                 }
                 tool(recordConcept)
                 extraTools.forEach { tool(it) }
+                onCondition("the student understands the concept", "practice")
             }
 
             // Phase 4: Practice with guided exercises
@@ -242,6 +245,7 @@ fun buildTeachingContext(
                 }
                 tool(trackProgress)
                 tool(adjustDifficulty)
+                onCondition("the student has done at least 5 problems", "review")
             }
 
             // Phase 5: Review what they learned
@@ -262,6 +266,8 @@ fun buildTeachingContext(
                     Ask if they want to do more or wrap up for today.
                     """.trimIndent()
                 }
+                onCondition("the student wants to do more", "teach")
+                onCondition("the student is done for today", "wrapup")
             }
 
             // Phase 6: Wrap up and encourage

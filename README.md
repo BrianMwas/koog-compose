@@ -155,12 +155,14 @@ val runCoach = koogCompose<RunState> {
         phase("ready", initial = true) {
             instructions { "Ask the user if they're ready for their run." }
             tool(StartRunTimerTool(stateStore))
+            onCondition("the user has started running", "running")
         }
 
         phase("running") {
             instructions { "The run is active. Check in if they go quiet for 15 minutes." }
             tool(BackgroundTimerTool())         // WorkManager — survives the app closing
             tool(LocationTrackerTool(stateStore))
+            onCondition("the user is back from their run", "finished")
         }
 
         phase("finished") {
@@ -226,10 +228,18 @@ That's it — a phase-driven AI agent with device tools, streaming into Compose.
 
 ### Phases
 
-A phase is a named stage in your conversation flow. Each one has its own system instructions and tool access. The LLM transitions between phases automatically — no manual routing code.
+A phase is a named stage in your conversation flow. Each one has its own system instructions and tool access. Declare where a phase can lead with `onCondition(on, targetPhase)`, and the LLM decides when to go there — no manual routing code. A phase without `onCondition` has no way out.
 
 ```
 ready ──► running ──► finished ──► END
+```
+
+`instructions { }` is read again at the start of every turn and whenever the agent enters the phase, so it can include the current app state:
+
+```kotlin
+phase("finished") {
+    instructions { "Congratulate the user on running ${stateStore.current.distanceKm} km." }
+}
 ```
 
 For more complex flows, phases can contain ordered **subphases** (sequential steps invisible to the router) and **parallel branches** (concurrent tool execution).
