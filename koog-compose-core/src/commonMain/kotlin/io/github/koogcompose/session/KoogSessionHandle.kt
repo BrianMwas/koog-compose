@@ -1,8 +1,10 @@
 package io.github.koogcompose.session
 
+import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.security.PermissionManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -66,11 +68,18 @@ public interface KoogSessionHandle {
 
     /**
      * Token-by-token stream of the agent's current response.
-     * During [AgentActivity.Reasoning], emits reasoning tokens.
-     * During [AgentActivity.Thinking], emits visible response tokens.
-     * Emits nothing between turns.
+     * Only emits visible text. For reasoning, see [activityDetail] or [events].
      */
     public val responseStream: Flow<String>
+
+    /**
+     * Everything that happens in this session, in order.
+     *
+     * Unlike [activity], which only holds the latest value, this doesn't skip anything. Every turn
+     * begins with [KoogEvent.TurnStarted]. Unless it is cancelled, it ends with one of
+     * [KoogEvent.TurnCompleted], [KoogEvent.TurnFailed] and [KoogEvent.AgentStuck].
+     */
+    public val events: SharedFlow<KoogEvent>
 
     /**
      * Optional tool confirmation manager for runtimes that execute guarded tools.
@@ -84,10 +93,16 @@ public interface KoogSessionHandle {
     /**
      * Sends a user message and starts a new agent turn.
      * Clears any sticky activity state ([Blocked], [Completed], [Failed])
-     * before starting the new turn.
+     * before starting the new turn. While another turn is running, the message waits for it.
      * Returns immediately — observe [activity] and [responseStream] for progress.
      */
     public fun send(userMessage: String)
+
+    /**
+     * Stops the current turn, including a tool that is running or waiting for approval, and drops the
+     * messages that were queued behind it. What was said and done until then stays in the history.
+     */
+    public fun cancel()
 
     /**
      * Clears persisted session state and resets the runtime to its initial

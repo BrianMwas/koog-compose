@@ -124,7 +124,9 @@ class SessionRunnerResumeAtTest {
             override val isRunning = kotlinx.coroutines.flow.MutableStateFlow(false)
             override val error = kotlinx.coroutines.flow.MutableStateFlow<Throwable?>(null)
             override val responseStream = kotlinx.coroutines.flow.flow<Nothing> { }
+            override val events = kotlinx.coroutines.flow.MutableSharedFlow<io.github.koogcompose.event.KoogEvent>()
             override fun send(userMessage: String) {}
+            override fun cancel() {}
             override fun reset() {}
         }
 

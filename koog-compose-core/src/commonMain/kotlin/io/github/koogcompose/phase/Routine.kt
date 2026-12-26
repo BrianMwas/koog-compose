@@ -4,33 +4,14 @@ import ai.koog.agents.core.agent.AIAgent
 import ai.koog.agents.core.agent.config.AIAgentConfig
 import ai.koog.agents.core.agent.config.MissingToolsConversionStrategy
 import ai.koog.agents.core.agent.config.ToolCallDescriber
-import ai.koog.agents.core.tools.Tool
 import ai.koog.agents.core.agent.entity.AIAgentGraphStrategy
 import ai.koog.agents.core.tools.ToolRegistry as KoogToolRegistry
 import ai.koog.prompt.dsl.prompt
 import ai.koog.prompt.executor.model.PromptExecutor
 import ai.koog.serialization.kotlinx.KotlinxSerializer
-import io.github.koogcompose.observability.EventSink
-import io.github.koogcompose.phase.Phase
-import io.github.koogcompose.phase.toTool
 import io.github.koogcompose.provider.KoogAIProvider
-import io.github.koogcompose.security.GuardrailEnforcer
 import io.github.koogcompose.session.KoogComposeContext
 import io.github.koogcompose.tool.toGuardedKoogTool
-
-/**
- * Builds the concrete Koog tools for a [Phase] — its own tools plus transition tools.
- * Used by [PhaseStrategyBuilder] to scope each phase subgraph.
- */
-internal fun Phase.buildKoogTools(
-    enforcer: GuardrailEnforcer?,
-    sessionId: String,
-    eventSink: EventSink,
-): List<Tool<*, *>> =
-    buildList {
-        toolRegistry.all.forEach { add(it.toGuardedKoogTool(enforcer, sessionId, eventSink)) }
-        transitions.forEach { transition -> add(transition.toTool().toGuardedKoogTool(enforcer, sessionId, eventSink)) }
-    }
 
 /**
  * A named, reusable agent strategy that wraps a pre-built [AIAgentGraphStrategy].

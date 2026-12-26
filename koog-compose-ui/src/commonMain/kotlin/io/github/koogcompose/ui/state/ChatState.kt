@@ -104,6 +104,21 @@ public class ChatState internal constructor(
         scope.launch { session.denyPendingToolExecution() }
     }
 
+    /**
+     * Approves [confirmation], and nothing else if it is no longer pending.
+     *
+     * Prefer this for prompts that the user answers. A late or repeated tap then can't approve
+     * another request that came up in the meantime.
+     */
+    public fun confirmToolExecution(confirmation: PendingConfirmation): Unit {
+        scope.launch { session.permissionManager.onUserConfirmed(confirmation) }
+    }
+
+    /** Denies [confirmation], and nothing else if it is no longer pending. */
+    public fun denyToolExecution(confirmation: PendingConfirmation): Unit {
+        scope.launch { session.permissionManager.onUserDenied(confirmation) }
+    }
+
     // ── Context ───────────────────────────────────────────────────────────────
 
     /**

@@ -50,6 +50,31 @@ class TestPhaseSessionTest {
     }
 
     @Test
+    fun phasesAreRecognisedWhenThereAreGlobalTools() {
+        val stateStore = KoogStateStore(TestAppState())
+        val context = testContext(
+            stateStore = stateStore,
+            locationTool = RecordLocationIntentTool(stateStore)
+        ).withTool(LookUpHelpTool)
+
+        val session = testPhaseSession(context) {
+            on("I need help with my location", phase = "greeting") {
+                transitionTo("location_check")
+            }
+            on("I need help with my location", phase = "location_check") {
+                callTool("LookUpHelp")
+                respondWith("Sure, fetching location now.")
+            }
+        }
+
+        val response = session.send("I need help with my location")
+
+        assertEquals("Sure, fetching location now.", response)
+        assertPhase(session, "location_check")
+        assertToolCalled(session, "LookUpHelp")
+    }
+
+    @Test
     fun simpleTextTurnWorksWithoutToolCalls() {
         val stateStore = KoogStateStore(TestAppState())
         val context = testContext(
@@ -195,6 +220,14 @@ private class RecordLocationIntentTool(
         }
         return ToolResult.Success("Location request captured.")
     }
+}
+
+private object LookUpHelpTool : SecureTool {
+    override val name: String = "LookUpHelp"
+    override val description: String = "Looks up a help article."
+    override val permissionLevel: PermissionLevel = PermissionLevel.SAFE
+
+    override suspend fun execute(args: JsonObject): ToolResult = ToolResult.Success("Found it.")
 }
 
 private class DeniedLocationTool : SecureTool {

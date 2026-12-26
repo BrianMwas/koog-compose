@@ -23,11 +23,13 @@ public data class KoogSession<S>(
     val store: SessionStore = InMemorySessionStore(),
     val config: KoogSessionConfig = KoogSessionConfig(),
     val eventHandlers: EventHandlers = EventHandlers.Empty,
+    val stateMigration: StateMigration<S>? = null,
 ) : KoogDefinition<S> {
     public fun resolveProviderFor(agent: KoogAgentDefinition): ProviderConfig =
         agent.provider ?: globalProvider
 
-    public fun findAgent(name: String): KoogAgentDefinition? = agentRegistry[name]
+    public fun findAgent(name: String): KoogAgentDefinition? =
+        agentRegistry[name] ?: mainAgent.takeIf { it.name == name }
 
     /** Creates a [PromptExecutor] backed by this session's global provider config. */
     override fun createExecutor(): ai.koog.prompt.executor.model.PromptExecutor =
@@ -46,13 +48,15 @@ public data class KoogSession<S>(
      * - activePhaseName → agent's initial phase (first phase marked initial=true, else first)
      * - stateStore     → shared across all agents in the session (same instance)
      * - config         → session-level KoogConfig
-     * - promptStack    → empty per agent (instructions live on phases)
+     * - promptStack    → agent's own instructions, ahead of those of its phases
      * - eventHandlers  → empty here; session-level handlers are merged in SessionRunner.buildAgent()
      */
     public fun contextFor(agent: KoogAgentDefinition): KoogComposeContext<S> =
         KoogComposeContext(
             providerConfig  = resolveProviderFor(agent),
-            promptStack     = PromptStack.Empty,
+            promptStack     = PromptStack {
+                if (agent.instructions.isNotBlank()) default { agent.instructions }
+            },
             toolRegistry    = agent.toolRegistry,
             phaseRegistry   = agent.phaseRegistry,
             activePhaseName = agent.phaseRegistry.initialPhase?.name,
@@ -65,7 +69,8 @@ public data class KoogSession<S>(
 // ── KoogSessionConfig ─────────────────────────────────────────────────────────
 
 public data class KoogSessionConfig(
-    val maxAgentIterations: Int = 15,
+    /** Most steps one agent run may take. See [KoogConfig.maxAgentIterations]. */
+    val maxAgentIterations: Int = DEFAULT_MAX_AGENT_ITERATIONS,
     val retryPolicy: RetryPolicy = RetryPolicy(),
     val guardrails: io.github.koogcompose.security.Guardrails =
         io.github.koogcompose.security.Guardrails.Default,
@@ -88,7 +93,7 @@ public data class KoogSessionConfig(
     )
 
     public class Builder {
-        public var maxAgentIterations: Int = 15
+        public var maxAgentIterations: Int = DEFAULT_MAX_AGENT_ITERATIONS
         public var streamingEnabled: Boolean = true
         public var auditLoggingEnabled: Boolean = true
         private var retryPolicy: RetryPolicy = RetryPolicy()
@@ -127,8 +132,9 @@ public class KoogSessionBuilder<S> {
     private var globalProvider: ProviderConfig? = null
     private var mainAgentDefinition: KoogAgentDefinition? = null
     private val specialists = mutableMapOf<String, KoogAgentDefinition>()
-    private var stateStore: KoogStateStore<S>? = null
+    private var sharedState: KoogStateStore<S>? = null
     private var stateSerializer: KSerializer<S>? = null
+    private var stateMigration: StateMigration<S>? = null
     private var store: SessionStore = InMemorySessionStore()
     private var config: KoogSessionConfig = KoogSessionConfig()
     private var eventHandlers: EventHandlers = EventHandlers.Empty
@@ -137,9 +143,38 @@ public class KoogSessionBuilder<S> {
         globalProvider = ProviderConfigBuilder().apply(block).build()
     }
 
-    public fun state(serializer: KSerializer<S>, block: () -> S) {
-        stateStore = KoogStateStore(block())
+    /** The shared app state, for the tools that read or change it. Call [state] first. */
+    public val stateStore: KoogStateStore<S>
+        get() = sharedState.orMissingState()
+
+    /**
+     * Uses an existing [store], for when something else needs it too, such as a specialist's tools.
+     *
+     * @param serializer Saves the state to the [SessionStore] after every turn.
+     */
+    public fun state(
+        store: KoogStateStore<S>,
+        serializer: KSerializer<S>? = null,
+        migration: StateMigration<S>? = null,
+    ) {
+        sharedState = store
         stateSerializer = serializer
+        stateMigration = migration
+    }
+
+    /**
+     * Shared app state, saved to the [SessionStore] after every turn.
+     *
+     * @param migration Upgrades state that an older version of the app saved.
+     */
+    public fun state(
+        serializer: KSerializer<S>,
+        migration: StateMigration<S>? = null,
+        block: () -> S,
+    ) {
+        sharedState = KoogStateStore(block())
+        stateSerializer = serializer
+        stateMigration = migration
     }
 
     public fun events(block: EventHandlers.Builder.() -> Unit) {
@@ -173,11 +208,12 @@ public class KoogSessionBuilder<S> {
             globalProvider  = provider,
             mainAgent       = main,
             agentRegistry   = specialists.toMap(),
-            stateStore      = stateStore,
+            stateStore      = sharedState,
             stateSerializer = stateSerializer,
             store           = store,
             config          = config,
             eventHandlers   = eventHandlers,
+            stateMigration  = stateMigration,
         )
     }
 }

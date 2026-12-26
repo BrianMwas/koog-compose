@@ -53,7 +53,8 @@ public class RoomSessionStore<S : Any>(
             currentPhaseName = sessionEntity.currentPhaseName,
             messageHistory = messageEntities.map { it.toSessionMessage() },
             serializedState = migratedState,
-            serializedStateVersion = effectiveMigration.schemaVersion,
+            // The session may have a migration of its own that is ahead of the one given to this store.
+            serializedStateVersion = maxOf(sessionEntity.serializedStateVersion, effectiveMigration.schemaVersion),
             contextVars = contextVarEntities.associate { it.key to it.value },
             toolCallCounts = sessionEntity.toolCallCountsJson
                 ?.let { json.decodeFromString<Map<String, Int>>(it) }

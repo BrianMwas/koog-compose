@@ -21,7 +21,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -30,7 +29,7 @@ import io.github.koogcompose.security.PendingConfirmation
 import io.github.koogcompose.tool.PermissionLevel
 import io.github.koogcompose.ui.state.ChatState
 import kotlin.coroutines.resume
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Contract for handling tool confirmation requests.
@@ -86,6 +85,9 @@ public interface ConfirmationHandler {
     /**
      * Called when a SENSITIVE or CRITICAL tool requires user approval.
      *
+     * Requests come one at a time. This call is cancelled when the request is withdrawn, for example
+     * because the turn was cancelled, so take the prompt off the screen then.
+     *
      * @param pending Details about the tool call requesting confirmation.
      * @return true if the user approved execution, false if denied.
      */
@@ -121,16 +123,13 @@ public fun ConfirmationObserver(
     chatState: ChatState,
     handler: ConfirmationHandler
 ): Unit {
-    val scope = rememberCoroutineScope()
     val pending by chatState.pendingConfirmationFlow.collectAsState()
 
     LaunchedEffect(pending) {
         val current = pending ?: return@LaunchedEffect
-        scope.launch {
-            val approved = handler.requestConfirmation(current)
-            if (approved) chatState.confirmToolExecution()
-            else chatState.denyToolExecution()
-        }
+        val approved = handler.requestConfirmation(current)
+        if (approved) chatState.confirmToolExecution(current)
+        else chatState.denyToolExecution(current)
     }
 }
 
@@ -261,9 +260,14 @@ public fun rememberDialogConfirmationHandler(): ConfirmationHandler {
     return remember {
         object : ConfirmationHandler {
             override suspend fun requestConfirmation(pending: PendingConfirmation): Boolean {
-                return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-                    pendingState = pending
-                    resolveCallback = { approved -> cont.resume(approved) }
+                try {
+                    return suspendCancellableCoroutine { cont ->
+                        pendingState = pending
+                        // A second tap can arrive before the dialog is gone.
+                        resolveCallback = { approved -> if (cont.isActive) cont.resume(approved) }
+                    }
+                } finally {
+                    if (pendingState == pending) pendingState = null
                 }
             }
         }

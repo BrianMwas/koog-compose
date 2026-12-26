@@ -17,7 +17,7 @@ import kotlinx.serialization.json.jsonObject
  *
  * Streaming note: the atomic directive is committed here on tool execution. The streaming
  * preview (components animating in *as the JSON arrives*) is layered on top by
- * [io.github.koogcompose.session.StreamingFeature] tapping tool-call argument deltas; both
+ * [io.github.koogcompose.session.ResponseStreamer] tapping tool-call argument deltas; both
  * paths converge because [io.github.koogcompose.layout.AgentLayoutDirective]s are idempotent
  * per correlationId.
  */

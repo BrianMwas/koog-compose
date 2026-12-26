@@ -367,7 +367,7 @@ private fun List<ChatMessage>.withPendingAttachments(attachments: List<Attachmen
     }
 }
 
-private fun StreamFrame.toAIResponseChunk(): AIResponseChunk? = when (this) {
+internal fun StreamFrame.toAIResponseChunk(): AIResponseChunk? = when (this) {
     is StreamFrame.TextDelta -> AIResponseChunk.TextDelta(text)
     is StreamFrame.TextComplete -> AIResponseChunk.TextComplete(text)
     is StreamFrame.ReasoningDelta -> text?.let(AIResponseChunk::ReasoningDelta)

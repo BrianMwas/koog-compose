@@ -185,7 +185,7 @@ public fun <S> testPhaseSession(
     val executor = FakePromptExecutor.Builder()
         .apply(block)
         .build(
-            phaseCatalog = PhaseCatalog.from(context.phaseRegistry),
+            phaseCatalog = PhaseCatalog.from(context.phaseRegistry, context.toolRegistry),
             initialPhaseName = context.activePhaseName ?: context.phaseRegistry.initialPhase?.name
         )
 

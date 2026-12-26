@@ -1,5 +1,6 @@
 package io.github.koogcompose.phase
 
+import ai.koog.agents.chatMemory.feature.ChatHistoryProvider
 import ai.koog.agents.chatMemory.feature.ChatMemory
 import ai.koog.agents.core.agent.AIAgent
 import ai.koog.agents.core.agent.config.AIAgentConfig
@@ -10,62 +11,57 @@ import ai.koog.agents.snapshot.feature.Persistence
 import ai.koog.agents.snapshot.providers.file.FilePersistenceStorageProvider
 import ai.koog.agents.snapshot.providers.filters.AgentCheckpointPredicateFilter
 import ai.koog.prompt.dsl.prompt
-import ai.koog.agents.core.tools.ToolRegistry as KoogToolRegistry
 import ai.koog.prompt.executor.model.PromptExecutor
+import ai.koog.prompt.message.Message
 import ai.koog.serialization.kotlinx.KotlinxSerializer
 import io.github.koogcompose.event.EventHandlers
 import io.github.koogcompose.event.KoogEvent
+import io.github.koogcompose.event.confirmationRequested
 import io.github.koogcompose.event.installKoogEventHandlers
 import io.github.koogcompose.layout.LayoutDirectiveProcessor
 import io.github.koogcompose.provider.resolveModel
 import io.github.koogcompose.security.AuditLogger
+import io.github.koogcompose.security.GuardedTool
 import io.github.koogcompose.security.GuardrailEnforcer
 import io.github.koogcompose.security.PermissionManager
 import io.github.koogcompose.session.CompressionTrigger
 import io.github.koogcompose.session.KoogComposeContext
+import io.github.koogcompose.session.ResponseStreamer
 import io.github.koogcompose.session.SessionStore
 import io.github.koogcompose.session.SessionStoreChatHistoryProvider
-import io.github.koogcompose.session.StreamingFeature
-import io.github.koogcompose.tool.toGuardedKoogTool
+import io.github.koogcompose.tool.SecureTool
 import io.github.koogcompose.workflow.EmitLayoutDirectiveSecureTool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlin.time.Clock
 
 /**
- * Creates a single [AIAgent] whose strategy is the multi-phase subgraph pipeline
- * built by [PhaseStrategyBuilder].
+ * Creates the koog [AIAgent] that runs the turns of a phase-based conversation.
  *
- * Four features are installed on every agent using Koog's install-feature pattern:
+ * The strategy is the graph built by [PhaseStrategyBuilder]. Three koog features are installed:
  *
- * 1. **[ChatMemory]** — owns conversation history. Loads history before each turn
- *    and saves it after via [SessionStoreChatHistoryProvider], which delegates to
- *    the caller's [SessionStore]. This replaces the manual `messageHistory` list
- *    that previously lived in [PhaseSession] and [SessionRunner].
+ * 1. **[ChatMemory]** — owns the conversation history. Loads it before each run and saves it after,
+ *    through the caller's [SessionStore].
  *
- * 2. **[StreamingFeature]** — intercepts [StreamFrame.TextDelta] events and emits
- *    tokens to [tokenSink] for real-time UI streaming. Now implements all three
- *    Koog feature interfaces (Graph, Functional, Planner).
+ * 2. **Koog [EventHandler]** via [installKoogEventHandlers] — maps Koog's lifecycle callbacks (tool
+ *    calls, agent completion, failures) to koog-compose's [KoogEvent] hierarchy.
  *
- * 3. **Koog [EventHandler]** via [KoogEventHandlerBridge] — maps Koog's native
- *    lifecycle callbacks (tool calls, agent completion, failures) to koog-compose's
- *    [KoogEvent] sealed hierarchy. Installed as a proper feature, not via direct
- *    handleEvents wiring. Previously [EventHandlers] was never called by any Koog hook.
- *
- * 4. **[Persistence]** — captures complete agent state (message history, current
+ * 3. **[Persistence]** — captures complete agent state (message history, current
  *    node, input data, timestamps) at each execution point. Supports rollback to
  *    previous checkpoints via Koog's snapshot API.
- *    **Disabled by default** — pass [persistenceStorage] to opt-in for crash recovery.
+ *    **Disabled by default** — pass `persistenceStorage` to opt-in for crash recovery.
  *    All data stays on the user's device.
  *
- * Call `agent.run(userMessage, sessionId)` — the two-arg overload is required
- * for [ChatMemory] to scope history correctly per session.
+ * Call `agent.run(userMessage, sessionId)`. Every run starts in the context's active phase: to
+ * continue in the phase the last run ended in, create the next agent with
+ * [KoogComposeContext.withPhase]. [io.github.koogcompose.session.PhaseSession] does this for you.
  */
 public object PhaseAwareAgent {
 
+    /** @param coroutineScope No longer used: events are dispatched in order, while the agent runs. */
+    @Suppress("UNUSED_PARAMETER")
     public fun <S> create(
         context: KoogComposeContext<S>,
         promptExecutor: PromptExecutor,
@@ -80,108 +76,99 @@ public object PhaseAwareAgent {
         permissionManager: PermissionManager? = null,
         layoutProcessor: LayoutDirectiveProcessor? = null,
     ): AIAgent<String, String> {
-
-        // Resolve [ToolName] refs in all phase instructions before building the strategy.
-        val resolvedContext = context.copy(
-            phaseRegistry = context.phaseRegistry.resolveToolRefs(context.toolRegistry)
-        )
-
-        val llmModel = resolveModel(resolvedContext.providerConfig)
-        val initialPhase = resolvedContext.phaseRegistry.initialPhase
-            ?: error("koog-compose: No phases registered. Add at least one phase { } block.")
-        var runtimePhaseName: String? = resolvedContext.activePhaseName ?: initialPhase.name
-
-        // Build session-scoped enforcer to apply guardrails, confirmations, and auditing
-        val enforcer = GuardrailEnforcer(
-            guardrails = resolvedContext.config.guardrails,
-            auditLogger = AuditLogger()
-        )
+        val enforcer = GuardrailEnforcer(context.config.guardrails, AuditLogger())
         if (permissionManager != null) {
             enforcer.onConfirmationRequired = { tool, args ->
+                permissionManager.confirm(tool, args) {
+                    eventHandlers.dispatch(confirmationRequested(tool, args, currentTurnId(), context.activePhaseName))
+                }
+            }
+        }
+
+        return build(
+            context = context,
+            promptExecutor = promptExecutor,
+            historyProvider = SessionStoreChatHistoryProvider(store, sessionId),
+            strategyName = strategyName,
+            streamer = ResponseStreamer(tokenSink, layoutProcessor),
+            streams = context.config.streamingEnabled && tokenSink != null,
+            eventHandlers = eventHandlers,
+            currentTurnId = currentTurnId,
+            layoutProcessor = layoutProcessor,
+            persistenceStorage = persistenceStorage,
+            guard = { GuardedTool(it, enforcer, sessionId = sessionId, eventSink = context.config.eventSink) },
+        )
+    }
+
+    /**
+     * @param onModelCall Called before every request to the model, with the conversation so far.
+     * @param shouldStop Checked after tools have run. When true, the run ends without another reply.
+     * @param guard Wraps every tool with the checks it has to pass before it runs.
+     */
+    internal fun build(
+        context: KoogComposeContext<*>,
+        promptExecutor: PromptExecutor,
+        historyProvider: ChatHistoryProvider,
+        strategyName: String,
+        streamer: ResponseStreamer,
+        streams: Boolean,
+        eventHandlers: EventHandlers,
+        currentTurnId: () -> String,
+        layoutProcessor: LayoutDirectiveProcessor?,
+        persistenceStorage: FilePersistenceStorageProvider<Path>? = null,
+        onModelCall: suspend (messages: List<Message>) -> Unit = {},
+        shouldStop: () -> Boolean = { false },
+        guard: (SecureTool) -> SecureTool,
+    ): AIAgent<String, String> {
+        val phases = context.phaseRegistry.resolveToolRefs(context.toolRegistry)
+        val initialPhase = phases.initialPhase
+            ?: error("koog-compose: No phases registered. Add at least one phase { } block.")
+        var phaseName = context.activePhaseName ?: initialPhase.name
+        requireNotNull(phases.resolve(phaseName)) { "koog-compose: Phase '$phaseName' not found in registry." }
+
+        // When a layout { } block is configured, let the agent drive the UI by calling
+        // emit_layout_directive — bridged to the session's layout processor.
+        val globalTools = context.toolRegistry.all +
+            listOfNotNull(layoutProcessor?.let(::EmitLayoutDirectiveSecureTool))
+        val scopes = phases.all.associateWith { it.toScopes(globalTools) }
+        val tools = PhaseTools(scopes.values.flatten(), guard)
+
+        val strategy = PhaseStrategyBuilder(
+            context = context.copy(phaseRegistry = phases, activePhaseName = phaseName),
+            scopes = scopes,
+            tools = tools,
+            streamer = streamer,
+            streams = streams,
+            onModelCall = onModelCall,
+            shouldStop = shouldStop,
+            onPhaseTransition = { from, to, toolCallId ->
+                phaseName = to
                 eventHandlers.dispatch(
-                    KoogEvent.ToolConfirmationRequested(
+                    KoogEvent.PhaseTransitioned(
                         timestampMs = Clock.System.now().toEpochMilliseconds(),
                         turnId = currentTurnId(),
-                        phaseName = runtimePhaseName,
-                        toolCallId = null,
-                        toolName = tool.name,
-                        permissionLevel = tool.permissionLevel,
-                        confirmationMessage = tool.confirmationMessage(args),
+                        phaseName = from,
+                        toolCallId = toolCallId,
+                        fromPhaseName = from,
+                        toPhaseName = to,
                     )
                 )
-                permissionManager.requestApproval(tool, args)
-            }
-        }
-        val eventSink = resolvedContext.config.eventSink
-
-        val strategy = PhaseStrategyBuilder.build(
-            context = resolvedContext,
-            strategyName = strategyName,
-            enforcer = enforcer,
-            sessionId = sessionId,
-            eventSink = eventSink,
-            onPhaseTransition = { fromPhaseName, toPhaseName, toolCallId ->
-                runtimePhaseName = toPhaseName
-                coroutineScope.launch {
-                    eventHandlers.dispatch(
-                        KoogEvent.PhaseTransitioned(
-                            timestampMs = Clock.System.now().toEpochMilliseconds(),
-                            turnId = currentTurnId(),
-                            phaseName = fromPhaseName,
-                            toolCallId = toolCallId,
-                            fromPhaseName = fromPhaseName,
-                            toPhaseName = toPhaseName,
-                        )
-                    )
-                }
             },
-        )
-
-        // Agent-level registry: only session-global tools live here.
-        // Phase-local and transition tools are scoped on the subgraphs built
-        // by PhaseStrategyBuilder, which keeps the model's visible tool set
-        // smaller for each active phase.
-        val globalKoogRegistry = KoogToolRegistry {
-            resolvedContext.toolRegistry.all.forEach {
-                tool(it.toGuardedKoogTool(enforcer, sessionId, eventSink))
-            }
-            // When a layout { } block is configured, let the agent drive the UI by
-            // calling emit_layout_directive — bridged to the session's layout processor.
-            if (layoutProcessor != null) {
-                tool(
-                    EmitLayoutDirectiveSecureTool(layoutProcessor)
-                        .toGuardedKoogTool(enforcer, sessionId, eventSink)
-                )
-            }
-        }
+        ).build(strategyName)
 
         val agentConfig = AIAgentConfig(
-            prompt = prompt("koog-compose-session") {
-                system(
-                    "$PHASE_SYSTEM_MARKER\n" +
-                        resolvedContext
-                            .copy(activePhaseName = initialPhase.name)
-                            .resolveEffectiveInstructions()
-                )
-            },
-            model = llmModel,
-            maxAgentIterations = resolvedContext.config.maxAgentIterations,
+            // The strategy adds the instructions when it enters a phase.
+            prompt = prompt("koog-compose-session") { },
+            model = resolveModel(context.providerConfig),
+            maxAgentIterations = context.config.maxAgentIterations,
             missingToolsConversionStrategy = MissingToolsConversionStrategy.Missing(
                 ToolCallDescriber.JSON
             ),
             serializer = KotlinxSerializer()
         )
 
-        // Build the ChatHistoryProvider that delegates to our SessionStore.
-        val historyProvider = SessionStoreChatHistoryProvider(
-            store = store,
-            sessionId = sessionId,
-        )
-
-        // Resolve ChatMemory window size from compression config if present.
-        // AfterMessages(n) → window of n messages. Otherwise use a safe default.
-        val compressionConfig = resolvedContext.config.historyCompression
-        val chatMemoryWindowSize: Int? = when (val trigger = compressionConfig?.trigger) {
+        // AfterMessages(n) → window of n messages.
+        val historyWindow: Int? = when (val trigger = context.config.historyCompression?.trigger) {
             is CompressionTrigger.AfterMessages -> trigger.messageCount
             is CompressionTrigger.Both -> trigger.messageCount
             else -> null
@@ -191,45 +178,23 @@ public object PhaseAwareAgent {
             promptExecutor = promptExecutor,
             agentConfig = agentConfig,
             strategy = strategy,
-            toolRegistry = globalKoogRegistry,
+            toolRegistry = tools.registry,
             installFeatures = {
-
-                // ── 1. ChatMemory — owns LLM history, scoped per sessionId ────────
                 install(ChatMemory) {
                     chatHistoryProvider = historyProvider
-                    if (chatMemoryWindowSize != null) {
-                        windowSize(chatMemoryWindowSize)
-                    }
+                    if (historyWindow != null) windowSize(historyWindow)
                 }
 
-                // ── 2. Streaming — token-by-token emission to UI ─────────────────
-                if (tokenSink != null) {
-                    install(StreamingFeature) {
-                        this.tokenSink = tokenSink
-                        this.coroutineScope = coroutineScope
-                        this.layoutProcessor = layoutProcessor
-                    }
-                }
-
-                // ── 3. EventHandler — Koog lifecycle → KoogEvent dispatch ─────────
-                // Installed via Koog's EventHandler feature, mapping callbacks to
-                // koog-compose's [KoogEvent] sealed hierarchy.
                 if (eventHandlers !== EventHandlers.Empty) {
                     install(EventHandler) {
                         installKoogEventHandlers(
                             eventHandlers = eventHandlers,
-                            phaseName = {
-                                runtimePhaseName
-                            },
+                            phaseName = { phaseName },
                             turnIdProvider = currentTurnId,
                         )
                     }
                 }
 
-                // ── 4. Persistence — full agent state checkpoints (OPT-IN) ───────
-                // Disabled by default. Pass persistenceStorage to enable crash recovery.
-                // When enabled, captures message history, current node, input data,
-                // and timestamps at each execution point.
                 if (persistenceStorage != null) {
                     install(Persistence) {
                         storage = persistenceStorage

@@ -46,7 +46,7 @@ public data class Phase(
     /**
      * When non-empty, this phase is a container of sequential sub-steps.
      * [PhaseStrategyBuilder] chains them as nested subgraphs in order.
-     * The parent phase's [transitions] only fire after ALL subphases complete.
+     * The parent phase's [transitions] are only offered in the last subphase.
      *
      * Subphase names are namespaced as `parentName__subphaseName`
      * (double underscore) to avoid collisions in the flat phaseSubgraphs map.
@@ -114,45 +114,39 @@ public class PhaseRegistry private constructor(
 
     /**
      * Returns a new [PhaseRegistry] with all [ToolName] references in phase
-     * instructions resolved against [globalRegistry].
+     * instructions resolved against [globalRegistry] and the phase's own tools.
      *
      * Called once by [PhaseAwareAgent] at build time — not on every turn.
      */
     public fun resolveToolRefs(globalRegistry: ToolRegistry): PhaseRegistry {
-        val resolved = phases.mapValues { (phaseName, phase) ->
-            phase.copy(
-                resolvedInstructions = ToolRefResolver.resolve(
-                    phase.instructions,
-                    globalRegistry,
-                    phaseName = phaseName,
-                    strict = true
-                ),
-                subphases = phase.subphases.map { sub ->
-                    sub.copy(
-                        resolvedInstructions = ToolRefResolver.resolve(
-                            sub.instructions,
-                            globalRegistry,
-                            phaseName = "$phaseName > ${sub.name}",
-                            strict = true
-                        )
-                    )
-                },
-                parallelGroups = phase.parallelGroups.map { group ->
-                    group.map { branch ->
-                        branch.copy(
-                            resolvedInstructions = ToolRefResolver.resolve(
-                                branch.instructions,
-                                globalRegistry,
-                                phaseName = "$phaseName > parallel > ${branch.name}",
-                                strict = true
-                            )
-                        )
-                    }
-                }
+        fun Phase.resolved(location: String, tools: ToolRegistry) = copy(
+            resolvedInstructions = ToolRefResolver.resolve(
+                instructions,
+                tools,
+                phaseName = location,
+                strict = true,
             )
-        }
-        return PhaseRegistry(resolved)
+        )
+
+        return PhaseRegistry(
+            phases.mapValues { (phaseName, phase) ->
+                val shared = globalRegistry + phase.toolRegistry.all
+                phase.resolved(phaseName, globalRegistry + phase.allTools()).copy(
+                    subphases = phase.subphases.map { sub ->
+                        sub.resolved("$phaseName > ${sub.name}", shared + sub.toolRegistry.all)
+                    },
+                    parallelGroups = phase.parallelGroups.map { group ->
+                        group.map { branch ->
+                            branch.resolved("$phaseName > parallel > ${branch.name}", shared + branch.toolRegistry.all)
+                        }
+                    },
+                )
+            }
+        )
     }
+
+    private operator fun ToolRegistry.plus(tools: List<SecureTool>): ToolRegistry =
+        tools.fold(this) { registry, tool -> registry.plus(tool) }
 
     public class Builder {
         private val phases = mutableMapOf<String, Phase>()

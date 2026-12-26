@@ -11,6 +11,7 @@ import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
 import ai.koog.utils.time.KoogClock
 import io.github.koogcompose.phase.PhaseRegistry
+import io.github.koogcompose.tool.ToolRegistry
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
@@ -502,7 +503,8 @@ internal class PhaseCatalog private constructor(
     internal companion object {
         internal val Empty: PhaseCatalog = PhaseCatalog(emptyMap())
 
-        internal fun from(registry: PhaseRegistry): PhaseCatalog {
+        /** [globalTools] are offered in every phase, next to the phase's own tools. */
+        internal fun from(registry: PhaseRegistry, globalTools: ToolRegistry): PhaseCatalog {
             if (registry.all.isEmpty()) {
                 return Empty
             }
@@ -510,7 +512,7 @@ internal class PhaseCatalog private constructor(
             return PhaseCatalog(
                 registry.all.associate { phase ->
                     phase.name to (
-                        phase.toolRegistry.all.map { tool -> tool.name }.toSet() +
+                        (globalTools.all + phase.toolRegistry.all).map { tool -> tool.name }.toSet() +
                             phase.transitions.map { transition -> transition.toolName }.toSet()
                         )
                 }

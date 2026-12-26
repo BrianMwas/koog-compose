@@ -4,6 +4,7 @@ import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.provider.AIProvider
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.PermissionManager
+import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.AgentActivity
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
@@ -14,14 +15,15 @@ import io.github.koogcompose.session.KoogSessionHandle
 import io.github.koogcompose.session.MessageRole
 import io.github.koogcompose.session.MessageState
 import io.github.koogcompose.session.isRunning
-import io.github.koogcompose.tool.ToolResult
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
@@ -29,14 +31,12 @@ import kotlin.time.Clock
 /**
  * Adapts a [KoogSessionHandle] into the [ChatSession] interface that [ChatState] requires.
  *
- * Maps [AgentActivity] to [ChatSessionState] so the UI reflects the full
- * three-layer state model without any changes to [ChatState] or the UI components.
- *
- * Activity → ChatSessionState mapping:
+ * The messages are built from [KoogSessionHandle.events], because every turn needs its own reply and
+ * [KoogSessionHandle.activity] can skip values. The rest of the state mirrors the activity:
  * - [AgentActivity.Reasoning]       → isStreaming=true, streamingContent="" (shimmer, no text yet)
  * - [AgentActivity.Thinking]        → isStreaming=true, streamingContent=partial response
  * - [AgentActivity.Executing]       → isStreaming=true, streamingContent=tool name
- * - [AgentActivity.WaitingForInput] → isStreaming=false (agent paused, waiting for user)
+ * - [AgentActivity.WaitingForInput] → isStreaming=true, streamingContent=""
  * - [AgentActivity.Blocked]         → isStreaming=false, error=fallback message
  * - [AgentActivity.Completed]       → isStreaming=false
  * - [AgentActivity.Failed]          → isStreaming=false, error=error message
@@ -44,26 +44,30 @@ import kotlin.time.Clock
  */
 internal class HandleBackedChatSession(
     private val handle: KoogSessionHandle,
-    private val scope: CoroutineScope,
-    override val initialContext: KoogComposeContext<*>,
-    private val provider: AIProvider = initialContext.createProvider(),
+    scope: CoroutineScope,
+    // Not an override: ChatSession reads it while it's being constructed, before this class has set it.
+    initialContext: KoogComposeContext<*>,
+    provider: AIProvider = initialContext.createProvider(),
 ) : ChatSession(
     initialContext = initialContext,
     provider       = provider,
     scope          = scope,
 ) {
-    private fun currentTimeMs(): Long {
-        return Clock.System.now().toEpochMilliseconds()
-    }
+    private val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val messageCount = MutableStateFlow(0)
 
-    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
-    private var streamingMessageId: String? = null
+    /** The message that the running turn writes its reply to. */
+    private var replyId: String? = null
+    private var replyPassIndex = 0
 
-    private val _state = MutableStateFlow(ChatSessionState())
-    override val state: StateFlow<ChatSessionState> = _state.asStateFlow()
+    override val state: StateFlow<ChatSessionState> =
+        combine(messages, handle.activity, handle.activityDetail, ::toState).stateIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            initialValue = toState(emptyList(), handle.activity.value, handle.activityDetail.value),
+        )
 
-    private val _events = MutableSharedFlow<KoogEvent>(extraBufferCapacity = 128)
-    override val events: SharedFlow<KoogEvent> = _events.asSharedFlow()
+    override val events: SharedFlow<KoogEvent> get() = handle.events
 
     override val permissionManager: PermissionManager = handle.permissionManager ?: PermissionManager(
         auditLogger = AuditLogger(),
@@ -72,151 +76,105 @@ internal class HandleBackedChatSession(
     )
 
     init {
-        // ── Token streaming → update the in-flight assistant message ──────────
-        scope.launch {
-            handle.responseStream.collect { token ->
-                val msgId = streamingMessageId ?: return@collect
-                _messages.update { list ->
-                    list.map { msg ->
-                        if (msg.id == msgId) msg.copy(content = msg.content + token)
-                        else msg
-                    }
-                }
-                syncState()
-            }
+        // Undispatched, so that it's already listening when the first message is sent.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            handle.events.collect(::onEvent)
         }
-
-        // ── Activity transitions → drive ChatSessionState ─────────────────────
+        // A cancelled turn has no event that ends it.
         scope.launch {
-            handle.activity.collect { activity ->
-                when (activity) {
-                    is AgentActivity.Thinking, AgentActivity.Reasoning -> {
-                        // Ensure a streaming message placeholder exists.
-                        if (streamingMessageId == null) {
-                            val id = "a-${currentTimeMs()}"
-                            streamingMessageId = id
-                            _messages.update { list ->
-                                list + ChatMessage(
-                                    id          = id,
-                                    role        = MessageRole.ASSISTANT,
-                                    content     = "",
-                                    state       = MessageState.STREAMING,
-                                    timestampMs = currentTimeMs(),
-                                )
-                            }
-                        }
-                        syncState()
-                        _events.tryEmit(
-                            KoogEvent.TurnStarted(
-                                timestampMs     = currentTimeMs(),
-                                turnId          = streamingMessageId ?: "",
-                                phaseName       = null,
-                                userMessageId   = "",
-                                text            = "",
-                                attachmentCount = 0,
-                            )
-                        )
-                    }
-
-                    is AgentActivity.Executing -> {
-                        // Tool in flight — keep the streaming placeholder alive,
-                        // update streamingContent with the tool name so the UI
-                        // can show "Running: toolName" if desired.
-                        syncState()
-                    }
-
-                    is AgentActivity.WaitingForInput -> {
-                        // Agent paused — stop the streaming indicator.
-                        syncState()
-                    }
-
-                    is AgentActivity.Completed -> {
-                        val msgId = streamingMessageId
-                        streamingMessageId = null
-                        if (msgId != null) {
-                            _messages.update { list ->
-                                list.map { msg ->
-                                    if (msg.id == msgId) msg.copy(state = MessageState.COMPLETE)
-                                    else msg
-                                }
-                            }
-                        }
-                        syncState()
-                        _events.tryEmit(
-                            KoogEvent.TurnCompleted(
-                                timestampMs        = currentTimeMs(),
-                                turnId             = msgId ?: "",
-                                phaseName          = null,
-                                assistantMessageId = msgId ?: "",
-                                toolNames          = emptyList(),
-                            )
-                        )
-                    }
-
-                    is AgentActivity.Failed -> {
-                        val msgId = streamingMessageId
-                        streamingMessageId = null
-                        if (msgId != null) {
-                            _messages.update { list ->
-                                list.map { msg ->
-                                    if (msg.id == msgId) msg.copy(state = MessageState.ERROR)
-                                    else msg
-                                }
-                            }
-                        }
-                        syncState()
-                        _events.tryEmit(
-                            KoogEvent.TurnFailed(
-                                timestampMs = currentTimeMs(),
-                                turnId      = msgId ?: "",
-                                phaseName   = null,
-                                message     = activity.error.message ?: "Unknown error",
-                            )
-                        )
-                    }
-
-                    is AgentActivity.Blocked -> {
-                        streamingMessageId = null
-                        syncState()
-                    }
-
-                    AgentActivity.Idle -> {
-                        syncState()
-                    }
-                }
-            }
+            handle.activity.filter { it == AgentActivity.Idle }.collect { finishReply(MessageState.COMPLETE) }
         }
+    }
+
+    // ── Messages ──────────────────────────────────────────────────────────────
+
+    private fun onEvent(event: KoogEvent) {
+        when (event) {
+            is KoogEvent.TurnStarted -> startReply(to = event.text)
+            is KoogEvent.ProviderChunkReceived -> {
+                val chunk = event.chunk
+                if (chunk is AIResponseChunk.TextDelta) appendToReply(chunk.text, event.passIndex)
+            }
+            is KoogEvent.TurnCompleted, is KoogEvent.AgentStuck -> finishReply(MessageState.COMPLETE)
+            is KoogEvent.TurnFailed -> finishReply(MessageState.ERROR)
+            else -> Unit
+        }
+    }
+
+    private fun startReply(to: String) {
+        finishReply(MessageState.COMPLETE)
+        val reply = newMessage(MessageRole.ASSISTANT, content = "", state = MessageState.STREAMING)
+        replyId = reply.id
+        replyPassIndex = 0
+        messages.update { list ->
+            // More messages can be waiting behind the one that this turn answers.
+            val lastReply = list.indexOfLast { it.role == MessageRole.ASSISTANT }
+            val question = list.withIndex().firstOrNull { (index, message) ->
+                index > lastReply && message.role == MessageRole.USER && message.content == to
+            }
+            val position = question?.let { it.index + 1 } ?: list.size
+            list.take(position) + reply + list.drop(position)
+        }
+    }
+
+    private fun appendToReply(text: String, passIndex: Int) = updateReply { reply ->
+        // What the agent says before and after using a tool are separate paragraphs.
+        val separator = if (passIndex != replyPassIndex && reply.content.isNotEmpty()) "\n\n" else ""
+        replyPassIndex = passIndex
+        reply.copy(content = reply.content + separator + text)
+    }
+
+    private fun finishReply(state: MessageState) {
+        updateReply { reply ->
+            // Nothing was said, for example because the turn was cancelled right away.
+            if (reply.content.isEmpty() && state == MessageState.COMPLETE) null else reply.copy(state = state)
+        }
+        replyId = null
+    }
+
+    /** @param change Returns the new message, or null to remove it. */
+    private fun updateReply(change: (ChatMessage) -> ChatMessage?) {
+        val list = messages.value
+        val reply = list.find { it.id == replyId } ?: return
+        val changed = change(reply)
+        messages.update { current ->
+            current.mapNotNull { message -> if (message.id == reply.id) changed else message }
+        }
+    }
+
+    private fun newMessage(
+        role: MessageRole,
+        content: String,
+        state: MessageState,
+        attachments: List<Attachment> = emptyList(),
+    ): ChatMessage {
+        messageCount.update { it + 1 }
+        return ChatMessage(
+            id          = "message-${messageCount.value}",
+            role        = role,
+            content     = content,
+            state       = state,
+            attachments = attachments,
+            timestampMs = Clock.System.now().toEpochMilliseconds(),
+        )
     }
 
     // ── ChatSession overrides ─────────────────────────────────────────────────
 
     override fun send(text: String, attachments: List<Attachment>) {
         if (text.isBlank() && attachments.isEmpty()) return
-        _messages.update { list ->
-            list + ChatMessage(
-                id          = "u-${currentTimeMs()}",
-                role        = MessageRole.USER,
-                content     = text,
-                state       = MessageState.COMPLETE,
-                attachments = attachments,
-                timestampMs = currentTimeMs(),
-            )
-        }
-        syncState()
+        val message = newMessage(MessageRole.USER, text, MessageState.COMPLETE, attachments)
+        messages.update { it + message }
         handle.send(text)
     }
 
-    override fun cancel() {
-        streamingMessageId = null
-        syncState()
-    }
+    override fun cancel() = handle.cancel()
 
     override fun regenerate() { /* not supported on handle runtime */ }
 
     override fun clearHistory() {
-        _messages.value = emptyList()
-        streamingMessageId = null
-        syncState()
+        replyId = null
+        messages.value = emptyList()
         handle.reset()
     }
 
@@ -224,32 +182,18 @@ internal class HandleBackedChatSession(
 
     override fun close() { /* scope lifecycle owned by rememberCoroutineScope() */ }
 
-    override suspend fun confirmPendingToolExecution(): ToolResult =
-        permissionManager.onUserConfirmed()
-
-    override suspend fun denyPendingToolExecution(): ToolResult =
-        permissionManager.onUserDenied()
-
-    // ── State sync ────────────────────────────────────────────────────────────
-
-    private fun syncState() {
-        val activity = handle.activity.value
-        val detail   = handle.activityDetail.value
-
-        _state.value = ChatSessionState(
-            messages         = _messages.value,
-            isStreaming      = activity.isRunning,
-            streamingContent = when (activity) {
-                is AgentActivity.Thinking        -> detail
-                is AgentActivity.Executing       -> detail
-                is AgentActivity.Reasoning       -> ""  // shimmer only, no text
-                else                             -> ""
-            },
-            error            = when (activity) {
-                is AgentActivity.Failed  -> activity.error.message
-                is AgentActivity.Blocked -> detail
-                else                     -> null
-            },
-        )
-    }
+    private fun toState(messages: List<ChatMessage>, activity: AgentActivity, detail: String) = ChatSessionState(
+        messages         = messages,
+        isStreaming      = activity.isRunning,
+        streamingContent = when (activity) {
+            is AgentActivity.Thinking  -> detail
+            is AgentActivity.Executing -> detail
+            else                       -> ""
+        },
+        error            = when (activity) {
+            is AgentActivity.Failed  -> activity.error.message
+            is AgentActivity.Blocked -> detail
+            else                     -> null
+        },
+    )
 }

@@ -1,10 +1,13 @@
 package io.github.koogcompose.session
 
 import ai.koog.prompt.executor.model.PromptExecutor
+import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.layout.DefaultLayoutDirectiveProcessor
+import io.github.koogcompose.security.PermissionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -40,27 +43,26 @@ public class PhaseSessionHandle<S>(
     override val responseStream: Flow<String>
         get() = delegate.responseStream
 
+    override val events: SharedFlow<KoogEvent>
+        get() = delegate.events
+
     override fun send(userMessage: String): Unit = delegate.send(userMessage)
+
+    override fun cancel(): Unit = delegate.cancel()
 
     override fun reset(): Unit = delegate.reset()
 
-    /**
-     * Resume at a named [phaseName] from any external trigger — push notification,
-     * deep link, background task.
-     *
-     * @param phaseName The phase to resume at.
-     * @param sessionId Override the conversation ID (defaults to [this.sessionId]).
-     * @param userMessage Optional user message. When null, a sentinel is used so
-     *   nothing is written to history.
-     * @throws IllegalArgumentException if the phase is not found.
-     */
     override fun supportsResumeAt(): Boolean = true
 
+    /** @see PhaseSession.resumeAt */
     override fun resumeAt(phaseName: String, sessionId: String, userMessage: String?): Unit =
         delegate.resumeAt(phaseName, sessionId, userMessage)
 
     override val toolCallCounts: StateFlow<Map<String, Int>>
         get() = delegate.toolCallCounts
+
+    override val permissionManager: PermissionManager
+        get() = delegate.permissionManager
 
     public val appState: StateFlow<S>?
         get() = delegate.appState
@@ -136,28 +138,26 @@ public class SessionRunnerHandle<S>(
     override val responseStream: Flow<String>
         get() = delegate.responseStream
 
+    override val events: SharedFlow<KoogEvent>
+        get() = delegate.events
+
     override fun send(userMessage: String): Unit = delegate.send(userMessage)
+
+    override fun cancel(): Unit = delegate.cancel()
 
     override fun reset(): Unit = delegate.reset()
 
-    /**
-     * Resume the agent at a named [phaseName] from any external trigger —
-     * push notification, deep link, background task.
-     *
-     * @param phaseName The phase to resume at.
-     * @param sessionId Override the conversation ID (defaults to [this.sessionId]).
-     * @param userMessage Optional user message to feed into the turn. When
-     *   null, a sentinel is used so nothing is written to history.
-     * @throws io.github.koogcompose.session.UnknownPhaseException if no registered
-     *   agent owns the given phase.
-     */
     override fun supportsResumeAt(): Boolean = true
 
+    /** @see SessionRunner.resumeAt */
     override fun resumeAt(phaseName: String, sessionId: String, userMessage: String?): Unit =
         delegate.resumeAt(phaseName, sessionId, userMessage)
 
     override val toolCallCounts: StateFlow<Map<String, Int>>
         get() = delegate.toolCallCounts
+
+    override val permissionManager: PermissionManager
+        get() = delegate.permissionManager
 
     public val activeAgentName: StateFlow<String>
         get() = delegate.activeAgentName

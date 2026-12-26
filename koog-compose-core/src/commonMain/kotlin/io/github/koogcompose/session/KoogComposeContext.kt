@@ -22,6 +22,7 @@ import io.github.koogcompose.provider.ProviderConfigBuilder
 import io.github.koogcompose.security.Guardrails
 import io.github.koogcompose.tool.SecureTool
 import io.github.koogcompose.tool.ToolRegistry
+import kotlinx.serialization.KSerializer
 
 
 /**
@@ -143,6 +144,14 @@ public class StuckDetectionConfigBuilder {
 }
 
 
+internal const val DEFAULT_MAX_AGENT_ITERATIONS: Int = 50
+
+internal fun <S> KoogStateStore<S>?.orMissingState(): KoogStateStore<S> =
+    checkNotNull(this) {
+        "koog-compose: Set the initial state before using stateStore. " +
+            "To use a store that you created yourself, pass it instead of a block, as in initialState(store)."
+    }
+
 /**
  * KoogConfig — runtime configuration for a [KoogComposeContext].
  */
@@ -156,7 +165,11 @@ public data class KoogConfig(
     val llmParams: LLMParamsConfig? = null,
     val responseCache: Boolean = false,
     val structureFixingRetries: Int = 3,
-    val maxAgentIterations: Int = 15,
+    /**
+     * Most steps one agent run may take. Entering a phase, calling the model and running its tools
+     * each count, so one tool call takes about four steps.
+     */
+    val maxAgentIterations: Int = DEFAULT_MAX_AGENT_ITERATIONS,
     val guardrails: Guardrails = Guardrails.Default,
     val stuckDetection: StuckDetectionConfig? = null,
     val eventSink: EventSink = NoOpEventSink,
@@ -171,7 +184,7 @@ public data class KoogConfig(
         public var responseCache: Boolean = false
         public var structureFixingRetries: Int = 3
         private var stuckDetection: StuckDetectionConfig? = null
-        public var maxAgentIterations: Int = 10
+        public var maxAgentIterations: Int = DEFAULT_MAX_AGENT_ITERATIONS
         public var eventSink: EventSink = NoOpEventSink
 
         private var historyCompression: HistoryCompressionConfig? = null
@@ -266,6 +279,7 @@ public class LLMParamsConfigBuilder {
  * - [activePhaseName]          → which phase is currently active
  * - [eventHandlers]            → session-level event observers
  * - [stateStore]               → typed shared app state (null if stateless)
+ * - [stateSerializer]          → saves the app state with the session (null to keep it in memory only)
  * - [config]                   → runtime config (retries, stuck detection, etc.)
  * - [contextualInstructions]   → environment-scoped instruction layers (new)
  *
@@ -300,6 +314,8 @@ public data class KoogComposeContext<S>(
     val config: KoogConfig,
     val contextualInstructions: List<ContextualInstruction> = emptyList(),
     val layoutEngineConfig: LayoutEngineConfig? = null,
+    val stateSerializer: KSerializer<S>? = null,
+    val stateMigration: StateMigration<S>? = null,
 ) : KoogDefinition<S> {
     public fun createProvider(): AIProvider =
         ProviderRuntimeRegistry.create(this) ?: KoogAIProvider(this)
@@ -384,7 +400,9 @@ public data class KoogComposeContext<S>(
         private var toolRegistry: ToolRegistry = ToolRegistry.Empty
         private var phaseRegistry: PhaseRegistry = PhaseRegistry.Empty
         private var activePhaseName: String? = null
-        private var stateStore: KoogStateStore<S>? = null
+        private var sharedState: KoogStateStore<S>? = null
+        private var stateSerializer: KSerializer<S>? = null
+        private var stateMigration: StateMigration<S>? = null
         private var eventHandlers: EventHandlers = EventHandlers.Empty
         private var config: KoogConfig = KoogConfig()
         private var contextualInstructions: List<ContextualInstruction> = emptyList()
@@ -405,12 +423,38 @@ public data class KoogComposeContext<S>(
         public fun phases(block: PhaseRegistry.Builder.() -> Unit) {
             phaseRegistry = PhaseRegistry.Builder().apply(block).build()
             if (activePhaseName == null) {
-                activePhaseName = phaseRegistry.all.firstOrNull()?.name
+                activePhaseName = phaseRegistry.initialPhase?.name
             }
         }
 
+        /** See [UnifiedAgentBuilder.stateStore]. */
+        public val stateStore: KoogStateStore<S>
+            get() = sharedState.orMissingState()
+
         public fun initialState(block: () -> S) {
-            stateStore = KoogStateStore(block())
+            sharedState = KoogStateStore(block())
+        }
+
+        /** Uses an existing [store]. See [UnifiedAgentBuilder.initialState]. */
+        public fun initialState(
+            store: KoogStateStore<S>,
+            serializer: KSerializer<S>? = null,
+            migration: StateMigration<S>? = null,
+        ) {
+            sharedState = store
+            stateSerializer = serializer
+            stateMigration = migration
+        }
+
+        /** Like [initialState], and also saves the state with the session. See [UnifiedAgentBuilder.initialState]. */
+        public fun initialState(
+            serializer: KSerializer<S>,
+            migration: StateMigration<S>? = null,
+            block: () -> S,
+        ) {
+            initialState(block)
+            stateSerializer = serializer
+            stateMigration = migration
         }
 
         public fun initialPhase(name: String) {
@@ -464,10 +508,12 @@ public data class KoogComposeContext<S>(
             phaseRegistry           = phaseRegistry,
             activePhaseName         = activePhaseName,
             eventHandlers           = eventHandlers,
-            stateStore              = stateStore,
+            stateStore              = sharedState,
             config                  = config,
             contextualInstructions  = contextualInstructions,
             layoutEngineConfig      = layoutEngineConfig,
+            stateSerializer         = stateSerializer,
+            stateMigration          = stateMigration,
         )
     }
 
@@ -548,8 +594,9 @@ public class UnifiedAgentBuilder<S> {
     private var toolRegistry: ToolRegistry = ToolRegistry.Empty
     private var phaseRegistry: PhaseRegistry = PhaseRegistry.Empty
     private var activePhaseName: String? = null
-    private var stateStore: KoogStateStore<S>? = null
-    private var stateSerializer: kotlinx.serialization.KSerializer<S>? = null
+    private var sharedState: KoogStateStore<S>? = null
+    private var stateSerializer: KSerializer<S>? = null
+    private var stateMigration: StateMigration<S>? = null
     private var eventHandlers: EventHandlers = EventHandlers.Empty
     private var config: KoogConfig = KoogConfig()
     private var contextualInstructions: List<ContextualInstruction> = emptyList()
@@ -578,12 +625,64 @@ public class UnifiedAgentBuilder<S> {
     public fun phases(block: PhaseRegistry.Builder.() -> Unit) {
         phaseRegistry = PhaseRegistry.Builder().apply(block).build()
         if (activePhaseName == null) {
-            activePhaseName = phaseRegistry.all.firstOrNull()?.name
+            activePhaseName = phaseRegistry.initialPhase?.name
         }
     }
 
+    /**
+     * The shared app state, for the tools that read or change it.
+     *
+     * ```kotlin
+     * initialState { AppState() }
+     * phases {
+     *     phase("main", initial = true) { tool(SaveNoteTool(stateStore)) }
+     * }
+     * ```
+     */
+    public val stateStore: KoogStateStore<S>
+        get() = sharedState.orMissingState()
+
     public fun initialState(block: () -> S) {
-        stateStore = KoogStateStore(block())
+        sharedState = KoogStateStore(block())
+    }
+
+    /**
+     * Uses an existing [store], for when something outside of this definition needs it too.
+     *
+     * Don't write `initialState { store.current }` for this. That makes a copy, so the session
+     * wouldn't see what the tools change.
+     *
+     * @param serializer Saves the state with the session. See the overload with an initial value.
+     */
+    public fun initialState(
+        store: KoogStateStore<S>,
+        serializer: KSerializer<S>? = null,
+        migration: StateMigration<S>? = null,
+    ) {
+        sharedState = store
+        stateSerializer = serializer
+        stateMigration = migration
+    }
+
+    /**
+     * Like [initialState], and also saves the state to the [SessionStore] after every turn. A new
+     * session with the same ID starts from the saved state instead of [block].
+     *
+     * ```kotlin
+     * initialState(AppState.serializer()) { AppState() }
+     * ```
+     *
+     * @param migration Upgrades state that an older version of the app saved. Not needed for new
+     *   properties that have a default value, or for removed ones.
+     */
+    public fun initialState(
+        serializer: KSerializer<S>,
+        migration: StateMigration<S>? = null,
+        block: () -> S,
+    ) {
+        initialState(block)
+        stateSerializer = serializer
+        stateMigration = migration
     }
 
     public fun initialPhase(name: String) {
@@ -645,11 +744,12 @@ public class UnifiedAgentBuilder<S> {
                 globalProvider = provider,
                 mainAgent = mainAgentDefinition!!,
                 agentRegistry = specialists.toMap(),
-                stateStore = stateStore,
+                stateStore = sharedState,
                 stateSerializer = stateSerializer,
                 store = store,
                 config = sessionConfig,
                 eventHandlers = eventHandlers,
+                stateMigration = stateMigration,
             )
         } else {
             // Single-agent path
@@ -660,10 +760,12 @@ public class UnifiedAgentBuilder<S> {
                 phaseRegistry = phaseRegistry,
                 activePhaseName = activePhaseName,
                 eventHandlers = eventHandlers,
-                stateStore = stateStore,
+                stateStore = sharedState,
                 config = config,
                 contextualInstructions = contextualInstructions,
                 layoutEngineConfig = layoutEngineConfig,
+                stateSerializer = stateSerializer,
+                stateMigration = stateMigration,
             )
         }
     }
