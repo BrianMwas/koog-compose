@@ -10,7 +10,12 @@ import ai.koog.prompt.dsl.prompt
 import ai.koog.prompt.executor.model.PromptExecutor
 import ai.koog.serialization.kotlinx.KotlinxSerializer
 import io.github.koogcompose.provider.KoogAIProvider
+import io.github.koogcompose.provider.modelParams
+import io.github.koogcompose.security.AuditLogger
+import io.github.koogcompose.security.GuardrailEnforcer
+import io.github.koogcompose.security.PermissionManager
 import io.github.koogcompose.session.KoogComposeContext
+import io.github.koogcompose.tool.PermissionLevel
 import io.github.koogcompose.tool.toGuardedKoogTool
 
 /**
@@ -38,10 +43,17 @@ public class KoogRoutine(
      * Tool registration mirrors [PhaseAwareAgent]: global tools + all phase tools
      * + all transition tools are registered so the LLM can call them regardless
      * of the current phase scope.
+     *
+     * Every tool call goes through the context's guardrails.
+     *
+     * @param permissionManager Asks the user before a sensitive or critical tool runs. Without one,
+     *   those tools are denied, unless `requireConfirmationForSensitive` is off, which lets
+     *   sensitive ones run.
      */
     public fun toAgent(
         context: KoogComposeContext<*>,
-        promptExecutor: PromptExecutor
+        promptExecutor: PromptExecutor,
+        permissionManager: PermissionManager? = null,
     ): AIAgent<String, String> {
         val provider = context.provider as? KoogAIProvider<*>
             ?: error("koog-compose: KoogRoutine '$id' requires a KoogAIProvider.")
@@ -52,7 +64,7 @@ public class KoogRoutine(
             ?: context.resolveEffectiveInstructions()
 
         val agentConfig = AIAgentConfig(
-            prompt = prompt("koog-compose-routine-$id") {
+            prompt = prompt("koog-compose-routine-$id", modelParams(context.config.llmParams, context.providerConfig)) {
                 system(systemPrompt)
             },
             model = provider.resolveModelForConfig(),
@@ -65,11 +77,17 @@ public class KoogRoutine(
 
         // Only session-global tools live on the agent-level registry.
         // Phase-local and transition tools are scoped on the graph subgraphs.
-        // NOTE: Routine doesn't have a sessionId, so we pass null enforcer → no guardrails
+        val enforcer = GuardrailEnforcer(context.config.guardrails, AuditLogger()).apply {
+            onConfirmationRequired = { tool, args ->
+                permissionManager?.confirm(tool, args, onQueued = {})
+                    ?: (!context.config.requireConfirmationForSensitive &&
+                        tool.permissionLevel == PermissionLevel.SENSITIVE)
+            }
+        }
         val toolRegistry = KoogToolRegistry {
             context.toolRegistry.all.forEach {
                 tool(it.toGuardedKoogTool(
-                    enforcer = null,
+                    enforcer = enforcer,
                     sessionId = "routine-$id",
                     eventSink = context.config.eventSink
                 ))
