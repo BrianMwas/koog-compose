@@ -1,12 +1,14 @@
 package io.github.koogcompose.ui.state
 
 import io.github.koogcompose.event.KoogEvent
-import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.AgentActivity
+import io.github.koogcompose.session.Attachment
+import io.github.koogcompose.session.ChatMessage
+import io.github.koogcompose.session.FinishReason
 import io.github.koogcompose.session.KoogComposeContext
 import io.github.koogcompose.session.KoogSessionHandle
+import io.github.koogcompose.session.MessagePart
 import io.github.koogcompose.session.MessageRole
-import io.github.koogcompose.session.MessageState
 import io.github.koogcompose.session.isRunning
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,35 +31,33 @@ class HandleBackedChatSessionTest {
         override val error = MutableStateFlow<Throwable?>(null)
         override val responseStream = emptyFlow<String>()
         override val events = MutableSharedFlow<KoogEvent>(extraBufferCapacity = 100)
-        val sent = mutableListOf<String>()
+        override val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+        override val inProgressMessage = MutableStateFlow<ChatMessage?>(null)
+        override var onFinish: ((FinishReason, ChatMessage?) -> Unit)? = null
+        val calls = mutableListOf<String>()
 
-        override fun send(userMessage: String) { sent += userMessage }
-        override fun cancel() = show(AgentActivity.Idle)
-        override fun reset() = show(AgentActivity.Idle)
+        override fun send(userMessage: String) {
+            calls += "send $userMessage"
+            messages.value += message("m${messages.value.size}", MessageRole.USER, userMessage)
+        }
 
-        fun show(value: AgentActivity) {
+        override fun cancel() { calls += "cancel" }
+        override fun regenerate() { calls += "regenerate" }
+        override fun reset() {
+            calls += "reset"
+            messages.value = emptyList()
+        }
+
+        fun show(value: AgentActivity, detail: String = "") {
+            activityDetail.value = detail
             activity.value = value
             isRunning.value = value.isRunning
         }
+    }
 
-        fun start(text: String) {
-            show(AgentActivity.Thinking)
-            events.tryEmit(KoogEvent.TurnStarted(0, "1", "main", "", text, 0))
-        }
-
-        fun reply(text: String, passIndex: Int = 0) {
-            events.tryEmit(KoogEvent.ProviderChunkReceived(0, "1", "main", passIndex, AIResponseChunk.TextDelta(text)))
-        }
-
-        fun complete(text: String) {
-            events.tryEmit(KoogEvent.TurnCompleted(0, "1", "main", "", emptyList()))
-            show(AgentActivity.Completed(text))
-        }
-
-        fun fail(message: String) {
-            events.tryEmit(KoogEvent.TurnFailed(0, "1", "main", message))
-            show(AgentActivity.Failed(IllegalStateException(message)))
-        }
+    private companion object {
+        fun message(id: String, role: MessageRole, text: String) =
+            ChatMessage(id, role, listOf(MessagePart.Text(text)), createdAt = 1)
     }
 
     private val handle = FakeHandle()
@@ -68,94 +68,56 @@ class HandleBackedChatSessionTest {
         initialContext = KoogComposeContext<Unit> { provider { ollama(model = "test") } },
     )
 
-    private fun TestScope.shown(chat: HandleBackedChatSession): List<String> {
+    @Test
+    fun `it shows the conversation of the handle`() = runTest {
+        val chat = chat()
+        handle.messages.value = listOf(message("1", MessageRole.ASSISTANT, "Welcome back"))
         runCurrent()
-        return chat.state.value.messages.map {
-            (if (it.role == MessageRole.USER) "user" else it.state.name.lowercase()) + ": " + it.content
-        }
+
+        assertEquals(handle.messages.value, chat.state.value.messages)
     }
 
     @Test
-    fun `a reply grows while it streams`() = runTest {
+    fun `the buttons go to the handle`() = runTest {
         val chat = chat()
+
         chat.send("Hi")
-        handle.start("Hi")
-        handle.reply("Let me ")
-        handle.reply("check.")
+        chat.cancel()
+        chat.regenerate()
+        chat.clearHistory()
+        runCurrent()
 
-        assertEquals(listOf("user: Hi", "streaming: Let me check."), shown(chat))
-        assertEquals(true, chat.state.value.isStreaming)
-
-        handle.reply("Done.", passIndex = 1)
-        handle.complete("Done.")
-
-        assertEquals(listOf("user: Hi", "complete: Let me check.\n\nDone."), shown(chat))
-        assertEquals(false, chat.state.value.isStreaming)
+        assertEquals(listOf("send Hi", "cancel", "regenerate", "reset"), handle.calls)
+        assertEquals(emptyList(), chat.state.value.messages)
     }
 
     @Test
-    fun `turns that end before the UI has looked still get a reply each`() = runTest {
+    fun `attachments stay visible on the message they were sent with`() = runTest {
         val chat = chat()
-        chat.send("one")
-        chat.send("two")
-        chat.send("two")
-        for (text in listOf("one", "two", "two")) {
-            handle.start(text)
-            handle.reply("ok")
-            handle.complete("ok")
-        }
+        val photo = Attachment.Image("content://photos/1", "Photo")
+
+        chat.send("Look", listOf(photo))
+        chat.send("And now?")
+        runCurrent()
 
         assertEquals(
-            listOf("user: one", "complete: ok", "user: two", "complete: ok", "user: two", "complete: ok"),
-            shown(chat),
+            listOf(listOf<Attachment>(photo), emptyList()),
+            chat.state.value.messages.map { it.attachments },
         )
-        assertEquals(6, chat.state.value.messages.distinctBy { it.id }.size)
     }
 
     @Test
-    fun `a turn that the app started has a reply but no question`() = runTest {
+    fun `the state follows the activity`() = runTest {
         val chat = chat()
-        handle.start("")
-        handle.reply("Time to stretch!")
-        handle.complete("Time to stretch!")
 
-        assertEquals(listOf("complete: Time to stretch!"), shown(chat))
-    }
-
-    @Test
-    fun `a failed turn is marked and shows its error`() = runTest {
-        val chat = chat()
-        chat.send("Hi")
-        handle.start("Hi")
-        handle.fail("offline")
-
-        assertEquals(listOf("user: Hi", "error: "), shown(chat))
-        assertEquals("offline", chat.state.value.error)
-    }
-
-    @Test
-    fun `stopping keeps what was said so far`() = runTest {
-        val chat = chat()
-        chat.send("Tell me a story")
-        handle.start("Tell me a story")
-        handle.reply("Once upon")
+        handle.show(AgentActivity.Thinking, "Once upon")
         runCurrent()
+        assertEquals(true, chat.state.value.isStreaming)
+        assertEquals("Once upon", chat.state.value.streamingContent)
 
-        chat.cancel()
-
-        assertEquals(listOf("user: Tell me a story", "complete: Once upon"), shown(chat))
+        handle.show(AgentActivity.Failed(IllegalStateException("offline")))
+        runCurrent()
         assertEquals(false, chat.state.value.isStreaming)
-    }
-
-    @Test
-    fun `stopping before anything was said leaves no empty reply`() = runTest {
-        val chat = chat()
-        chat.send("Hi")
-        handle.start("Hi")
-        runCurrent()
-
-        chat.cancel()
-
-        assertEquals(listOf("user: Hi"), shown(chat))
+        assertEquals("offline", chat.state.value.error)
     }
 }

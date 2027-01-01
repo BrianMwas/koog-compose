@@ -3,6 +3,7 @@ package io.github.koogcompose.tool
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Duration
 
 /**
  * Describes a single parameter of a [SecureTool] for inline schema rendering and bridge conversion.
@@ -116,6 +117,16 @@ public interface SecureTool {
      * Optional list of platform-specific system permissions required by this tool.
      */
     public val requiredSystemPermissions: List<String> get() = emptyList()
+
+    /**
+     * How long a successful result may be reused when the agent calls this tool again with the same
+     * arguments. Null, the default, runs the tool every time.
+     *
+     * Only for tools that look something up. While a result is reused, the tool doesn't run, doesn't
+     * count towards rate limits, and the user isn't asked again. Each session keeps its own results,
+     * until it is reset.
+     */
+    public val cacheTtl: Duration? get() = null
 
     /** Executes the tool with the provided [args]. */
     public suspend fun execute(args: JsonObject): ToolResult

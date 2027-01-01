@@ -33,6 +33,16 @@ public sealed class AgentEvent {
         override val timestampMs: Long = currentTimeMs(),
     ) : AgentEvent()
 
+    /** An earlier result of [toolName] was reused, because of its `cacheTtl`. The tool didn't run. */
+    public data class ToolCacheHit(
+        val sessionId: String,
+        val toolName: String,
+        val args: JsonObject,
+        /** How old the result is. */
+        val ageMs: Long,
+        override val timestampMs: Long = currentTimeMs(),
+    ) : AgentEvent()
+
     public data class GuardrailDenied(
         val sessionId: String,
         val toolName: String,

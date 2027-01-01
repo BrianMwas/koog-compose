@@ -20,6 +20,7 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.MessagePart
 import ai.koog.prompt.message.RequestMetaInfo
 import ai.koog.utils.time.KoogClock
+import io.github.koogcompose.provider.bindsThinkingToHistory
 import io.github.koogcompose.session.CompressionTrigger
 import io.github.koogcompose.session.ContextCondition
 import io.github.koogcompose.session.HistoryCompression
@@ -66,6 +67,7 @@ internal class PhaseStrategyBuilder(
 
     /** True in a phase entered by a transition, where the user's message is already in the history. */
     private var continuesTurn = false
+    private var sentMessages: List<Message> = emptyList()
 
     fun build(strategyName: String): AIAgentGraphStrategy<String, String> =
         strategy<String, String>(strategyName) {
@@ -172,6 +174,7 @@ internal class PhaseStrategyBuilder(
             }
 
     private suspend fun AIAgentLLMWriteSession.requestReply(): Message.Assistant {
+        dropInvalidThinking()
         onModelCall(prompt.messages)
         return if (streams) {
             streamer.collect(requestLLMStreaming()).also { reply ->
@@ -180,6 +183,17 @@ internal class PhaseStrategyBuilder(
         } else {
             requestLLM().also { streamer.publish(it) }
         }
+    }
+
+    /** Changing phases and compressing the history rewrite what the thinking in the history was based on. */
+    private fun AIAgentLLMWriteSession.dropInvalidThinking() {
+        val isUnchanged = prompt.messages.take(sentMessages.size) == sentMessages
+        if (!isUnchanged && context.providerConfig.bindsThinkingToHistory) {
+            rewritePrompt { current ->
+                current.withMessages { messages -> messages.mapNotNull { it.withoutReasoning() } }
+            }
+        }
+        sentMessages = prompt.messages
     }
 
     private fun AIAgentLLMWriteSession.appendToolResults(results: ReceivedToolResults) {
@@ -219,6 +233,13 @@ internal class PhaseStrategyBuilder(
 
 private val Message.Assistant.toolCalls: List<MessagePart.Tool.Call>
     get() = parts.filterIsInstance<MessagePart.Tool.Call>()
+
+/** Null when there is nothing else in this message. */
+private fun Message.withoutReasoning(): Message? {
+    if (this !is Message.Assistant) return this
+    val others = parts.filterNot { it is MessagePart.Reasoning }
+    return if (others.isEmpty()) null else copy(parts = others)
+}
 
 // ── StrategyBuilder alias for extension functions ──────────────────────────────
 

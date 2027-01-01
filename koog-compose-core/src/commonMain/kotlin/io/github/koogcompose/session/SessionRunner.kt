@@ -75,6 +75,8 @@ public class SessionRunner<S>(
         },
     )
 
+    override val messages: StateFlow<List<ChatMessage>> get() = core.messages
+    override val inProgressMessage: StateFlow<ChatMessage?> get() = core.inProgressMessage
     override val activity: StateFlow<AgentActivity> get() = core.activity
     override val activityDetail: StateFlow<String> get() = core.activityDetail
     override val isRunning: StateFlow<Boolean> get() = core.isRunning
@@ -102,9 +104,17 @@ public class SessionRunner<S>(
         core.startTurn(userMessage, run = ::runTurn)
     }
 
+    override var onFinish: ((finishReason: FinishReason, message: ChatMessage?) -> Unit)? by core::onFinish
+
+    override fun regenerate() {
+        core.regenerate(::runTurn)
+    }
+
     override fun cancel() {
         core.cancel()
     }
+
+    override suspend fun awaitTurns(): Unit = core.awaitTurns()
 
     override fun reset() {
         core.reset(alsoDelete = session.agentRegistry.values.map(::separateHistoryId)) {
@@ -184,10 +194,10 @@ public class SessionRunner<S>(
         _activeAgentName.value = agent.name
     }
 
-    private fun restorePhase(saved: AgentSession): String? {
-        val agent = saved.contextVars[ACTIVE_AGENT_VAR]?.let(session::findAgent) ?: session.mainAgent
+    private fun restorePhase(vars: Map<String, String>, phaseName: String): String? {
+        val agent = vars[ACTIVE_AGENT_VAR]?.let(session::findAgent) ?: session.mainAgent
         activate(agent)
-        return agent.phaseRegistry.resolve(saved.currentPhaseName)?.name ?: agent.initialPhaseName
+        return agent.phaseRegistry.resolve(phaseName)?.name ?: agent.initialPhaseName
     }
 
     private fun executorFor(agent: KoogAgentDefinition): PromptExecutor =

@@ -4,7 +4,6 @@ import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.provider.AIProvider
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.PermissionManager
-import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.AgentActivity
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
@@ -13,26 +12,21 @@ import io.github.koogcompose.session.ChatSessionState
 import io.github.koogcompose.session.KoogComposeContext
 import io.github.koogcompose.session.KoogSessionHandle
 import io.github.koogcompose.session.MessageRole
-import io.github.koogcompose.session.MessageState
 import io.github.koogcompose.session.isRunning
+import io.github.koogcompose.session.toMessagePart
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlin.time.Clock
 
 /**
  * Adapts a [KoogSessionHandle] into the [ChatSession] interface that [ChatState] requires.
  *
- * The messages are built from [KoogSessionHandle.events], because every turn needs its own reply and
- * [KoogSessionHandle.activity] can skip values. The rest of the state mirrors the activity:
+ * The messages are [KoogSessionHandle.messages]. The rest of the state mirrors the activity:
  * - [AgentActivity.Reasoning]       → isStreaming=true, streamingContent="" (shimmer, no text yet)
  * - [AgentActivity.Thinking]        → isStreaming=true, streamingContent=partial response
  * - [AgentActivity.Executing]       → isStreaming=true, streamingContent=tool name
@@ -53,18 +47,19 @@ internal class HandleBackedChatSession(
     provider       = provider,
     scope          = scope,
 ) {
-    private val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
-    private val messageCount = MutableStateFlow(0)
+    /**
+     * Attachments of the messages sent from here, by message ID. The agent only gets the text, but the
+     * user should still see what they attached.
+     */
+    private val attachmentsById = MutableStateFlow<Map<String, List<Attachment>>>(emptyMap())
 
-    /** The message that the running turn writes its reply to. */
-    private var replyId: String? = null
-    private var replyPassIndex = 0
+    private val messages = combine(handle.messages, attachmentsById, ::withAttachments)
 
     override val state: StateFlow<ChatSessionState> =
         combine(messages, handle.activity, handle.activityDetail, ::toState).stateIn(
             scope = scope,
             started = SharingStarted.Eagerly,
-            initialValue = toState(emptyList(), handle.activity.value, handle.activityDetail.value),
+            initialValue = toState(handle.messages.value, handle.activity.value, handle.activityDetail.value),
         )
 
     override val events: SharedFlow<KoogEvent> get() = handle.events
@@ -75,106 +70,32 @@ internal class HandleBackedChatSession(
         userId = null,
     )
 
-    init {
-        // Undispatched, so that it's already listening when the first message is sent.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            handle.events.collect(::onEvent)
-        }
-        // A cancelled turn has no event that ends it.
-        scope.launch {
-            handle.activity.filter { it == AgentActivity.Idle }.collect { finishReply(MessageState.COMPLETE) }
-        }
-    }
-
-    // ── Messages ──────────────────────────────────────────────────────────────
-
-    private fun onEvent(event: KoogEvent) {
-        when (event) {
-            is KoogEvent.TurnStarted -> startReply(to = event.text)
-            is KoogEvent.ProviderChunkReceived -> {
-                val chunk = event.chunk
-                if (chunk is AIResponseChunk.TextDelta) appendToReply(chunk.text, event.passIndex)
-            }
-            is KoogEvent.TurnCompleted, is KoogEvent.AgentStuck -> finishReply(MessageState.COMPLETE)
-            is KoogEvent.TurnFailed -> finishReply(MessageState.ERROR)
-            else -> Unit
-        }
-    }
-
-    private fun startReply(to: String) {
-        finishReply(MessageState.COMPLETE)
-        val reply = newMessage(MessageRole.ASSISTANT, content = "", state = MessageState.STREAMING)
-        replyId = reply.id
-        replyPassIndex = 0
-        messages.update { list ->
-            // More messages can be waiting behind the one that this turn answers.
-            val lastReply = list.indexOfLast { it.role == MessageRole.ASSISTANT }
-            val question = list.withIndex().firstOrNull { (index, message) ->
-                index > lastReply && message.role == MessageRole.USER && message.content == to
-            }
-            val position = question?.let { it.index + 1 } ?: list.size
-            list.take(position) + reply + list.drop(position)
-        }
-    }
-
-    private fun appendToReply(text: String, passIndex: Int) = updateReply { reply ->
-        // What the agent says before and after using a tool are separate paragraphs.
-        val separator = if (passIndex != replyPassIndex && reply.content.isNotEmpty()) "\n\n" else ""
-        replyPassIndex = passIndex
-        reply.copy(content = reply.content + separator + text)
-    }
-
-    private fun finishReply(state: MessageState) {
-        updateReply { reply ->
-            // Nothing was said, for example because the turn was cancelled right away.
-            if (reply.content.isEmpty() && state == MessageState.COMPLETE) null else reply.copy(state = state)
-        }
-        replyId = null
-    }
-
-    /** @param change Returns the new message, or null to remove it. */
-    private fun updateReply(change: (ChatMessage) -> ChatMessage?) {
-        val list = messages.value
-        val reply = list.find { it.id == replyId } ?: return
-        val changed = change(reply)
-        messages.update { current ->
-            current.mapNotNull { message -> if (message.id == reply.id) changed else message }
-        }
-    }
-
-    private fun newMessage(
-        role: MessageRole,
-        content: String,
-        state: MessageState,
-        attachments: List<Attachment> = emptyList(),
-    ): ChatMessage {
-        messageCount.update { it + 1 }
-        return ChatMessage(
-            id          = "message-${messageCount.value}",
-            role        = role,
-            content     = content,
-            state       = state,
-            attachments = attachments,
-            timestampMs = Clock.System.now().toEpochMilliseconds(),
-        )
+    private fun withAttachments(
+        messages: List<ChatMessage>,
+        attachments: Map<String, List<Attachment>>,
+    ): List<ChatMessage> = messages.map { message ->
+        val files = attachments[message.id] ?: return@map message
+        message.copy(parts = files.map { it.toMessagePart() } + message.parts)
     }
 
     // ── ChatSession overrides ─────────────────────────────────────────────────
 
     override fun send(text: String, attachments: List<Attachment>) {
         if (text.isBlank() && attachments.isEmpty()) return
-        val message = newMessage(MessageRole.USER, text, MessageState.COMPLETE, attachments)
-        messages.update { it + message }
+        val before = handle.messages.value.mapTo(mutableSetOf()) { it.id }
         handle.send(text)
+        if (attachments.isEmpty()) return
+        // The handle adds the message before it returns.
+        val sent = handle.messages.value.lastOrNull { it.role == MessageRole.USER && it.id !in before } ?: return
+        attachmentsById.update { it + (sent.id to attachments) }
     }
 
     override fun cancel() = handle.cancel()
 
-    override fun regenerate() { /* not supported on handle runtime */ }
+    override fun regenerate() = handle.regenerate()
 
     override fun clearHistory() {
-        replyId = null
-        messages.value = emptyList()
+        attachmentsById.value = emptyMap()
         handle.reset()
     }
 

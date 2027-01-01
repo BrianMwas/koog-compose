@@ -16,8 +16,9 @@ import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
 import io.github.koogcompose.session.KoogComposeContext
+import io.github.koogcompose.session.MessagePart as ChatMessagePart
 import io.github.koogcompose.session.MessageRole
-import io.github.koogcompose.session.ToolMessageKind
+import io.github.koogcompose.session.toMessagePart
 import io.github.koogcompose.tool.SecureTool
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -70,8 +71,8 @@ private fun SecureTool.toToolDescriptor(): ToolDescriptor {
 private fun ChatMessage.toPromptMessage(): Message = when (role) {
     MessageRole.USER -> {
         val parts = buildList<MessagePart.RequestPart> {
-            if (content.isNotBlank()) {
-                add(MessagePart.Text(content))
+            if (textContent.isNotBlank()) {
+                add(MessagePart.Text(textContent))
             }
             addAll(attachments.map(Attachment::toContentPart))
         }
@@ -79,31 +80,32 @@ private fun ChatMessage.toPromptMessage(): Message = when (role) {
     }
 
     MessageRole.ASSISTANT ->
-        Message.Assistant(content, ResponseMetaInfo.create(KoogClock.System))
+        Message.Assistant(textContent, ResponseMetaInfo.create(KoogClock.System))
 
     MessageRole.SYSTEM ->
-        Message.System(content, RequestMetaInfo.create(KoogClock.System))
+        Message.System(textContent, RequestMetaInfo.create(KoogClock.System))
 
     // koog 1.0.0: tool calls/results are MessagePart.Tool.* in Assistant/User messages.
-    MessageRole.TOOL -> when (toolKind) {
-        ToolMessageKind.CALL -> Message.Assistant(
+    MessageRole.TOOL -> when (val part = parts.firstOrNull()) {
+        is ChatMessagePart.ToolCall -> Message.Assistant(
             MessagePart.Tool.Call(
-                id = toolCallId,
-                tool = toolName ?: "unknown_tool",
-                args = content,
+                id = part.id,
+                tool = part.toolName,
+                args = part.args.toString(),
             ),
             metaInfo = ResponseMetaInfo.create(KoogClock.System),
         )
 
-        ToolMessageKind.RESULT,
-        null -> Message.User(
+        is ChatMessagePart.ToolResult -> Message.User(
             MessagePart.Tool.Result(
-                id = toolCallId,
-                tool = toolName ?: "unknown_tool",
-                output = content,
+                id = part.id,
+                tool = part.toolName,
+                output = part.result,
             ),
             metaInfo = RequestMetaInfo.create(KoogClock.System),
         )
+
+        else -> error("The tool message '$id' has neither a call nor a result.")
     }
 }
 
@@ -146,7 +148,7 @@ private fun List<ChatMessage>.withPendingAttachments(attachments: List<Attachmen
 
     return mapIndexed { index, message ->
         if (index == lastUserIndex) {
-            message.copy(attachments = message.attachments + attachments)
+            message.copy(parts = message.parts + attachments.map(Attachment::toMessagePart))
         } else {
             message
         }

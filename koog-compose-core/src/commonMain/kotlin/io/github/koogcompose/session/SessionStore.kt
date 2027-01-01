@@ -154,7 +154,13 @@ public data class AgentSession(
     /** Tool call frequency counts. Keyed by tool name, value is call count for this session. */
     val toolCallCounts: Map<String, Int> = emptyMap(),
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /**
+     * The conversation as the user sees it, with reasoning and metadata. [messageHistory] is what the
+     * model gets to see. A store that doesn't save this still works: the messages are then restored
+     * from [messageHistory], without the reasoning.
+     */
+    val transcript: List<ChatMessage> = emptyList(),
 )
 
 /**
@@ -163,8 +169,8 @@ public data class AgentSession(
  * Maps directly to Koog's internal message types so the full conversation
  * can be replayed into a new PromptExecutor session on resume.
  *
- * @param role "system" | "user" | "assistant" | "tool_result"
- * @param content The text content of the message.
+ * @param role "system" | "user" | "assistant" | "reasoning" | "tool_call" | "tool_result"
+ * @param content The text content of the message, or the arguments of a tool_call.
  * @param toolName Non-null for tool_call and tool_result roles.
  * @param toolCallId Matches a tool_call to its tool_result.
  */

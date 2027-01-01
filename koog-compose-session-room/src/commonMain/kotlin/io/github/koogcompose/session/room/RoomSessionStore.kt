@@ -1,6 +1,7 @@
 package io.github.koogcompose.session.room
 
 import io.github.koogcompose.session.AgentSession
+import io.github.koogcompose.session.ChatMessage
 import io.github.koogcompose.session.SessionMessage
 import io.github.koogcompose.session.SessionStore
 import io.github.koogcompose.session.StateMigration
@@ -60,7 +61,10 @@ public class RoomSessionStore<S : Any>(
                 ?.let { json.decodeFromString<Map<String, Int>>(it) }
                 ?: emptyMap(),
             createdAt = sessionEntity.createdAt,
-            updatedAt = sessionEntity.updatedAt
+            updatedAt = sessionEntity.updatedAt,
+            transcript = sessionEntity.transcriptJson
+                ?.let { json.decodeFromString<List<ChatMessage>>(it) }
+                ?: emptyList(),
         )
     }
 
@@ -77,7 +81,8 @@ public class RoomSessionStore<S : Any>(
                     Json.encodeToString(session.toolCallCounts)
                 } else null,
                 createdAt = session.createdAt,
-                updatedAt = now
+                updatedAt = now,
+                transcriptJson = session.transcript.ifEmpty { null }?.let { json.encodeToString(it) },
             )
         )
 

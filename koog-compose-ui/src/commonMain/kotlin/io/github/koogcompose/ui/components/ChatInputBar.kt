@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -27,6 +28,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -134,6 +137,22 @@ public object ChatInputBarDefaults {
     }
 
     @Composable
+    public fun StopAction(
+        onClick: () -> Unit,
+        colors: ChatInputBarColors,
+        dimensions: ChatInputBarDimensions,
+    ): Unit {
+        IconButton(onClick = onClick) {
+            Icon(
+                imageVector = Icons.Default.Stop,
+                contentDescription = "Stop",
+                tint = colors.sendActive,
+                modifier = Modifier.size(dimensions.actionIconSize),
+            )
+        }
+    }
+
+    @Composable
     public fun SendAction(
         canSend: Boolean,
         onClick: () -> Unit,
@@ -208,6 +227,7 @@ public fun AttachmentChip(
  * - A multi-line text field for user input
  * - Attachment preview chips with removal capability
  * - Send button (enabled only when text is non-empty)
+ * - Stop button while the agent is working
  * - Customizable leading/trailing action buttons
  * - Automatic character count management
  *
@@ -298,10 +318,16 @@ public fun ChatInputBar(
             )
 
             val canSend = chatState.inputText.isNotBlank() || chatState.attachments.isNotEmpty()
+            val sessionState by chatState.sessionStateFlow.collectAsState()
+
+            if (sessionState.isStreaming) {
+                ChatInputBarDefaults.StopAction(chatState::cancel, colors, dimensions)
+            }
 
             if (trailingActions != null) {
                 trailingActions()
-            } else {
+                // A message that is typed while the agent works can still be sent. It waits for its turn.
+            } else if (!sessionState.isStreaming || canSend) {
                 ChatInputBarDefaults.SendAction(
                     canSend = canSend,
                     onClick = chatState::send,

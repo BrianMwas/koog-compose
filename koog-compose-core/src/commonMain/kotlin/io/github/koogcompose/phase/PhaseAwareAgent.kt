@@ -19,6 +19,7 @@ import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.event.confirmationRequested
 import io.github.koogcompose.event.installKoogEventHandlers
 import io.github.koogcompose.layout.LayoutDirectiveProcessor
+import io.github.koogcompose.provider.modelParams
 import io.github.koogcompose.provider.resolveModel
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.GuardedTool
@@ -158,7 +159,7 @@ public object PhaseAwareAgent {
 
         val agentConfig = AIAgentConfig(
             // The strategy adds the instructions when it enters a phase.
-            prompt = prompt("koog-compose-session") { },
+            prompt = prompt("koog-compose-session", modelParams(context.config.llmParams, context.providerConfig)) { },
             model = resolveModel(context.providerConfig),
             maxAgentIterations = context.config.maxAgentIterations,
             missingToolsConversionStrategy = MissingToolsConversionStrategy.Missing(

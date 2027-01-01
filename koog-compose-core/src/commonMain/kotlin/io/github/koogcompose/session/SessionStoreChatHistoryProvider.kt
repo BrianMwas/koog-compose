@@ -41,16 +41,12 @@ internal class SessionStoreChatHistoryProvider(
 
         store.save(
             sessionId,
-            AgentSession(
-                sessionId              = sessionId,
-                currentPhaseName       = existing?.currentPhaseName ?: "",
-                messageHistory         = sessionMessages,
-                serializedState        = existing?.serializedState,
-                serializedStateVersion = existing?.serializedStateVersion ?: 0,
-                contextVars            = existing?.contextVars ?: emptyMap(),
-                toolCallCounts         = existing?.toolCallCounts ?: emptyMap(),
-                createdAt              = existing?.createdAt ?: now,
-                updatedAt              = now,
+            existing?.copy(messageHistory = sessionMessages, updatedAt = now) ?: AgentSession(
+                sessionId        = sessionId,
+                currentPhaseName = "",
+                messageHistory   = sessionMessages,
+                createdAt        = now,
+                updatedAt        = now,
             )
         )
     }
@@ -109,6 +105,7 @@ private fun SessionMessage.toKoogMessage(): Message? {
     return when (role) {
         "user"        -> Message.User(content = content, metaInfo = reqMeta)
         "assistant"   -> Message.Assistant(content = content, metaInfo = respMeta)
+        "reasoning"   -> Message.Assistant(MessagePart.Reasoning(content = listOf(content)), metaInfo = respMeta)
         "system"      -> Message.System(content = content, metaInfo = reqMeta)
         // koog 1.0.0: tool calls/results are MessagePart.Tool.* parts, not standalone
         // messages. A tool call rides in an assistant message; a tool result in a user message.
@@ -150,6 +147,9 @@ private fun Message.toSessionMessage(): List<SessionMessage> = when (this) {
     is Message.Assistant -> parts.mapNotNull { part ->
         when (part) {
             is MessagePart.Text -> SessionMessage(role = "assistant", content = part.text)
+            // Without the signature: providers that sign it only need it until the turn is over.
+            is MessagePart.Reasoning -> SessionMessage(role = "reasoning", content = part.content.joinToString("\n"))
+                .takeIf { it.content.isNotBlank() }
             is MessagePart.Tool.Call -> SessionMessage(
                 role       = "tool_call",
                 content    = part.args,

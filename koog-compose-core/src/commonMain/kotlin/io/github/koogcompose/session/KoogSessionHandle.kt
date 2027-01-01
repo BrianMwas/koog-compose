@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 
 /**
  * Unified runtime interface for both single-agent ([PhaseSession]) and
@@ -67,8 +68,30 @@ public interface KoogSessionHandle {
     public val error: StateFlow<Throwable?>
 
     /**
+     * The conversation, including the reply that is being written and messages that wait for their
+     * turn ([MessageState.SENDING]). Saved with the session, so it's back after a restart.
+     */
+    public val messages: StateFlow<List<ChatMessage>>
+
+    /** The reply that is being written, null between turns. It is part of [messages], too. */
+    public val inProgressMessage: StateFlow<ChatMessage?>
+
+    /**
+     * Called once at the end of every turn, with the reply if there is one. A message that [cancel]
+     * drops before its turn comes counts as a cancelled turn.
+     *
+     * - [FinishReason.STOP] and [FinishReason.LENGTH]: the turn is complete.
+     * - [FinishReason.CANCELLED]: [cancel] or [reset] was called, or the session's scope was closed.
+     * - [FinishReason.ERROR]: the turn failed, see [error], or the agent is stuck.
+     *
+     * Runs in the session's coroutine scope. The turn is over by then, so calling [send] and
+     * [regenerate] in here works.
+     */
+    public var onFinish: ((finishReason: FinishReason, message: ChatMessage?) -> Unit)?
+
+    /**
      * Token-by-token stream of the agent's current response.
-     * Only emits visible text. For reasoning, see [activityDetail] or [events].
+     * Only emits visible text. For reasoning, see [inProgressMessage].
      */
     public val responseStream: Flow<String>
 
@@ -76,8 +99,8 @@ public interface KoogSessionHandle {
      * Everything that happens in this session, in order.
      *
      * Unlike [activity], which only holds the latest value, this doesn't skip anything. Every turn
-     * begins with [KoogEvent.TurnStarted]. Unless it is cancelled, it ends with one of
-     * [KoogEvent.TurnCompleted], [KoogEvent.TurnFailed] and [KoogEvent.AgentStuck].
+     * begins with [KoogEvent.TurnStarted] and ends with one of [KoogEvent.TurnCompleted],
+     * [KoogEvent.TurnFailed], [KoogEvent.TurnCancelled] and [KoogEvent.AgentStuck].
      */
     public val events: SharedFlow<KoogEvent>
 
@@ -100,9 +123,30 @@ public interface KoogSessionHandle {
 
     /**
      * Stops the current turn, including a tool that is running or waiting for approval, and drops the
-     * messages that were queued behind it. What was said and done until then stays in the history.
+     * messages that were queued behind it.
+     *
+     * What the agent was writing is discarded. What it said and did before, in the same turn, stays:
+     * tools that have run can't be undone.
      */
     public fun cancel()
+
+    /**
+     * Replaces the last reply: sends the last user message again, from where the conversation was before
+     * it. Also works for a reply that failed or was cancelled. Does nothing while a turn is running or
+     * waiting, or when there hasn't been one.
+     *
+     * The agent doesn't know about its first attempt. What the tools have done then is not undone, and
+     * they may run again.
+     */
+    public fun regenerate()
+
+    /**
+     * Waits until all turns that were started so far are over, for example in a background task that
+     * the system stops as soon as it returns. Don't call it from within a turn.
+     */
+    public suspend fun awaitTurns() {
+        isRunning.first { !it }
+    }
 
     /**
      * Clears persisted session state and resets the runtime to its initial

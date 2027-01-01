@@ -37,9 +37,11 @@ import kotlinx.coroutines.flow.StateFlow
  * ## Reasoning support
  * When the provider emits [AIResponseChunk.ReasoningDelta], the activity
  * transitions to [AgentActivity.Reasoning] and reasoning tokens accumulate
- * in [activityDetail]. When reasoning ends ([AIResponseChunk.TextDelta] arrives),
- * activity transitions to [AgentActivity.Thinking]. Models that don't emit
- * reasoning tokens skip Reasoning entirely: Idle → Thinking.
+ * in [activityDetail] and as a [MessagePart.Reasoning] in [inProgressMessage]. When reasoning ends
+ * ([AIResponseChunk.TextDelta] arrives), activity transitions to [AgentActivity.Thinking]. Models that
+ * don't emit reasoning tokens skip Reasoning entirely: Idle → Thinking.
+ *
+ * Claude only reasons when the provider is configured with `thinking = true`.
  */
 public class PhaseSession<S>(
     public val context: KoogComposeContext<S>,
@@ -72,9 +74,11 @@ public class PhaseSession<S>(
         stateStore = context.stateStore,
         stateCodec = context.stateSerializer?.let { StateCodec(it, context.stateMigration) },
         layoutProcessor = layoutProcessor,
-        restorePhase = { saved -> context.phaseRegistry.resolve(saved.currentPhaseName)?.name },
+        restorePhase = { _, phaseName -> context.phaseRegistry.resolve(phaseName)?.name },
     )
 
+    override val messages: StateFlow<List<ChatMessage>> get() = core.messages
+    override val inProgressMessage: StateFlow<ChatMessage?> get() = core.inProgressMessage
     override val activity: StateFlow<AgentActivity> get() = core.activity
     override val activityDetail: StateFlow<String> get() = core.activityDetail
     override val isRunning: StateFlow<Boolean> get() = core.isRunning
@@ -100,9 +104,17 @@ public class PhaseSession<S>(
         core.startTurn(userMessage, detectStuck = true, run = ::runAgent)
     }
 
+    override var onFinish: ((finishReason: FinishReason, message: ChatMessage?) -> Unit)? by core::onFinish
+
+    override fun regenerate() {
+        core.regenerate(::runAgent)
+    }
+
     override fun cancel() {
         core.cancel()
     }
+
+    override suspend fun awaitTurns(): Unit = core.awaitTurns()
 
     override fun reset() {
         core.reset()

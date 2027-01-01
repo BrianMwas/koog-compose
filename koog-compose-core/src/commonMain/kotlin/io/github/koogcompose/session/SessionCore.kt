@@ -7,11 +7,14 @@ import io.github.koogcompose.event.confirmationRequested
 import io.github.koogcompose.layout.DefaultLayoutDirectiveProcessor
 import io.github.koogcompose.observability.AgentEvent
 import io.github.koogcompose.phase.PhaseAwareAgent
+import io.github.koogcompose.provider.resolveModel
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.GuardedTool
 import io.github.koogcompose.security.GuardrailEnforcer
 import io.github.koogcompose.security.PermissionManager
+import io.github.koogcompose.security.ToolResultCache
 import io.github.koogcompose.tool.ToolResult
+import io.github.koogcompose.tool.toModelText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -25,7 +28,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /**
  * What [PhaseSession] and [SessionRunner] have in common: running turns one at a time, reporting what
@@ -34,15 +39,15 @@ import kotlinx.coroutines.withContext
  * The guardrails, the audit log and the pending approvals live here and not in the agent, because
  * every turn gets a new agent.
  *
- * @param restorePhase Picks up where a saved session left off. Returns the phase to continue in, or
- *   null when that phase no longer exists.
+ * @param restorePhase Goes back to where the session was when it had these [extraVars] and this phase.
+ *   Returns the phase to continue in, or null when that phase no longer exists.
  * @param extraVars Saved along with the session, for [restorePhase] to read.
  * @param endsRunAfterTools Checked after tools have run. When true, the agent stops there instead of replying.
  * @param onToolSucceeded Called with the name of each tool that ran and wasn't denied.
  */
 internal class SessionCore<S>(
     private val sessionId: String,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val store: SessionStore,
     private val config: KoogConfig,
     private val initialPhase: String,
@@ -50,7 +55,7 @@ internal class SessionCore<S>(
     private val stateStore: KoogStateStore<S>?,
     private val stateCodec: StateCodec<S>?,
     private val layoutProcessor: DefaultLayoutDirectiveProcessor? = null,
-    private val restorePhase: (AgentSession) -> String?,
+    private val restorePhase: (vars: Map<String, String>, phaseName: String) -> String?,
     private val extraVars: () -> Map<String, String> = { emptyMap() },
     private val endsRunAfterTools: () -> Boolean = { false },
     private val onToolSucceeded: (toolName: String) -> Unit = {},
@@ -88,6 +93,13 @@ internal class SessionCore<S>(
     private val _events = MutableSharedFlow<KoogEvent>(extraBufferCapacity = Int.MAX_VALUE)
     val events: SharedFlow<KoogEvent> = _events.asSharedFlow()
 
+    private val transcript = Transcript()
+    val messages: StateFlow<List<ChatMessage>> get() = transcript.messages
+    val inProgressMessage: StateFlow<ChatMessage?> get() = transcript.inProgress
+
+    @Volatile
+    var onFinish: ((finishReason: FinishReason, message: ChatMessage?) -> Unit)? = null
+
     val auditLogger = AuditLogger()
     val permissionManager = PermissionManager(
         auditLogger = auditLogger,
@@ -99,7 +111,22 @@ internal class SessionCore<S>(
 
     // ── Turn state ─────────────────────────────────────────────────────────
 
+    /** A turn that has started, with what it takes to run it again. */
+    private class Turn(
+        val message: String?,
+        val messageId: String?,
+        val phaseName: String,
+        val historyId: String,
+        val history: List<SessionMessage>,
+        val vars: Map<String, String>,
+        val replyId: String? = null,
+    )
+
     private val turns = TurnQueue(scope)
+    private val waitingTurns = MutableStateFlow(0)
+    private var lastTurn: Turn? = null
+    private var reportCancelled: (() -> Unit)? = null
+    private val toolResults = ToolResultCache()
     private var streamer = ResponseStreamer()
     private var isRestored = false
     private var isPhaseForced = false
@@ -155,37 +182,150 @@ internal class SessionCore<S>(
         prepare: () -> Unit = {},
         run: suspend (input: String) -> String,
     ) {
-        turns.submit {
-            // First, so that whoever sees the new turn ID doesn't mistake the last turn's result for this one's.
-            show(AgentActivity.Thinking)
-            _error.value = null
-            _turnId.value += 1
-            try {
-                // Before announcing the turn, because they decide which phase it starts in.
-                val preparation = runCatching {
-                    restore()
-                    prepare()
-                }
-                if (_turnId.value == 1) report(AgentEvent.SessionStarted(sessionId, _currentPhase.value))
-                dispatch(turnStarted(message.orEmpty()))
-                preparation.getOrThrow()
-                if (detectStuck && message != null && isStuckOn(message)) return@submit
-
-                layoutProcessor?.beginTurn()
-                streamer = ResponseStreamer(_responseStream, layoutProcessor, ::onChunk)
-                val response = run(message ?: PROACTIVE_TURN_MESSAGE)
-                save()
-                _lastResponse.value = response
-                dispatch(turnCompleted(response))
-                show(AgentActivity.Completed(response), response)
-            } catch (e: Throwable) {
-                // The tools that did run may have changed the app state.
-                runCatching { save() }
-                if (e is CancellationException) currentCoroutineContext().ensureActive()
-                fail(e)
-            }
+        val messageId = message?.let(transcript::enqueue)
+        submitTurn(messageId) {
+            runTurn(message, messageId, detectStuck, prepare, run)
         }
     }
+
+    /**
+     * Runs the last turn again, from the point where it started. Does nothing while a turn is running
+     * or waiting, or when there hasn't been one.
+     */
+    fun regenerate(run: suspend (input: String) -> String) {
+        if (_isRunning.value || waitingTurns.value > 0) return
+        submitTurn(messageId = null) {
+            val turn = try {
+                rewind()
+            } catch (e: Throwable) {
+                if (!currentCoroutineContext().isActive) {
+                    waitingTurns.update { it - 1 }
+                    reportCancelled = { onFinish?.invoke(FinishReason.CANCELLED, null) }
+                    throw e
+                }
+                waitingTurns.update { it - 1 }
+                fail(e)
+                onFinish?.invoke(FinishReason.ERROR, null)
+                return@submitTurn
+            }
+            if (turn == null) waitingTurns.update { it - 1 }
+            else runTurn(turn.message, turn.messageId, detectStuck = false, prepare = {}, run = run)
+        }
+    }
+
+    private fun submitTurn(messageId: String?, block: suspend () -> Unit) {
+        waitingTurns.update { it + 1 }
+        val onDropped = {
+            waitingTurns.update { it - 1 }
+            messageId?.let(transcript::drop)
+            onFinish?.invoke(FinishReason.CANCELLED, null)
+            Unit
+        }
+        turns.submit(onDropped = onDropped, block = block)
+    }
+
+    private suspend fun runTurn(
+        message: String?,
+        messageId: String?,
+        detectStuck: Boolean,
+        prepare: () -> Unit,
+        run: suspend (input: String) -> String,
+    ) {
+        // First, so that whoever sees the new turn ID doesn't mistake the last turn's result for this one's.
+        show(AgentActivity.Thinking)
+        waitingTurns.update { it - 1 }
+        _error.value = null
+        _turnId.value += 1
+        val replyId = transcript.begin(messageId)
+        var finishReason = FinishReason.ERROR
+        var reply: ChatMessage?
+        try {
+            // Before announcing the turn, because they decide which phase it starts in.
+            val preparation = runCatching {
+                restore()
+                prepare()
+            }
+            if (_turnId.value == 1) report(AgentEvent.SessionStarted(sessionId, _currentPhase.value))
+            dispatch(turnStarted(message.orEmpty(), messageId))
+            preparation.getOrThrow()
+            lastTurn = Turn(
+                message = message,
+                messageId = messageId,
+                phaseName = _currentPhase.value,
+                historyId = historyId,
+                history = store.load(historyId)?.messageHistory.orEmpty(),
+                vars = extraVars(),
+                replyId = replyId,
+            )
+            val stuck = config.stuckDetection?.takeIf {
+                detectStuck && message != null && isStuckOn(message, it.threshold)
+            }
+            if (stuck != null) {
+                transcript.add(AIResponseChunk.TextDelta(stuck.fallbackMessage))
+                reply = transcript.finish(FinishReason.ERROR, state = MessageState.COMPLETE)
+                save()
+                showStuck(stuck)
+            } else {
+                layoutProcessor?.beginTurn()
+                streamer = ResponseStreamer(_responseStream, layoutProcessor, ::onChunk, transcript::onReply)
+                val response = run(message ?: PROACTIVE_TURN_MESSAGE)
+                reply = transcript.finish(FinishReason.STOP)
+                finishReason = reply?.metadata?.finishReason ?: FinishReason.STOP
+                save()
+                _lastResponse.value = response
+                dispatch(turnCompleted(reply, replyId))
+                show(AgentActivity.Completed(response), response)
+            }
+        } catch (e: Throwable) {
+            val isCancelled = !currentCoroutineContext().isActive
+            reply = transcript.finish(if (isCancelled) FinishReason.CANCELLED else FinishReason.ERROR)
+            // The tools that did run may have changed the app state.
+            runCatching { save() }
+            if (isCancelled) {
+                withContext(NonCancellable) { dispatch(turnCancelled()) }
+                reportCancelled = { onFinish?.invoke(FinishReason.CANCELLED, reply) }
+                // Whoever cancelled the turn reports it, once the session is ready for the next one.
+                if (!scope.isActive) showIdle()
+                throw e
+            }
+            finishReason = FinishReason.ERROR
+            fail(e)
+        }
+        // Last, so that it can send a message or regenerate the reply.
+        onFinish?.invoke(finishReason, reply)
+    }
+
+    /**
+     * Takes the session back to the start of the last turn, and its reply out of the conversation. What
+     * its tools have done stays done.
+     */
+    private suspend fun rewind(): Turn? {
+        restore()
+        val turn = lastTurn ?: lastSavedTurn() ?: return null
+        store.load(turn.historyId)?.let { store.save(turn.historyId, it.copy(messageHistory = turn.history)) }
+        historyId = turn.historyId
+        moveTo(restorePhase(turn.vars, turn.phaseName) ?: turn.phaseName)
+        transcript.removeReply(turn.messageId, turn.replyId)
+        return turn
+    }
+
+    /** The last turn that was started before the app was. */
+    private suspend fun lastSavedTurn(): Turn? {
+        val question = transcript.lastQuestion() ?: return null
+        val history = store.load(historyId)?.messageHistory.orEmpty()
+        val start = history.indexOfLast { it.role == "user" && it.content == question.textContent }
+        return Turn(
+            message = question.textContent,
+            messageId = question.id,
+            phaseName = _currentPhase.value,
+            historyId = historyId,
+            history = if (start == -1) history else history.take(start),
+            vars = extraVars(),
+        )
+    }
+
+    /** Waits for all turns that were started until now. */
+    suspend fun awaitTurns() = turns.join()
 
     /**
      * Runs one agent from the current phase until it replies without calling a tool.
@@ -213,19 +353,30 @@ internal class SessionCore<S>(
             // killed before that, the model has to know next time what its tools have already done.
             onModelCall = { messages ->
                 history.store(historyId, messages)
+                transcript.keep()
                 save()
             },
             shouldStop = endsRunAfterTools,
-            guard = { GuardedTool(it, enforcer, sessionId = sessionId, eventSink = config.eventSink) },
+            guard = {
+                GuardedTool(it, enforcer, sessionId = sessionId, eventSink = config.eventSink, cache = toolResults)
+            },
         )
+        transcript.modelId = resolveModel(context.providerConfig).id
         return agent.run(input, historyId)
     }
 
     /** Stops the running turn and drops the ones queued behind it. */
     fun cancel() {
         turns.submit(cancelEarlier = true) {
-            if (_activity.value.isRunning) show(AgentActivity.Idle)
+            if (_activity.value.isRunning || reportCancelled != null) showIdle()
         }
+    }
+
+    private fun showIdle() {
+        show(AgentActivity.Idle)
+        val report = reportCancelled
+        reportCancelled = null
+        report?.invoke()
     }
 
     /** Cancels all turns and starts over. [onReset] runs once they have stopped. */
@@ -239,12 +390,15 @@ internal class SessionCore<S>(
                 lastInput = null
                 sameInputCount = 0
                 historyId = sessionId
+                lastTurn = null
+                toolResults.clear()
+                transcript.clear()
                 _currentPhase.value = initialPhase
                 _lastResponse.value = null
                 _error.value = null
                 _turnId.value = 0
                 _toolCallCounts.value = emptyMap()
-                show(AgentActivity.Idle)
+                showIdle()
             } catch (e: Throwable) {
                 if (e is CancellationException) currentCoroutineContext().ensureActive()
                 fail(e)
@@ -274,7 +428,8 @@ internal class SessionCore<S>(
             }
             saved.contextVars[HISTORY_ID_VAR]?.let { historyId = it }
             _toolCallCounts.value = saved.toolCallCounts
-            val phase = restorePhase(saved)
+            transcript.restore(saved)
+            val phase = restorePhase(saved.contextVars, saved.currentPhaseName)
             if (phase != null && !isPhaseForced) moveTo(phase)
         }
         isRestored = true
@@ -306,6 +461,7 @@ internal class SessionCore<S>(
                     contextVars = saved.contextVars - HISTORY_ID_VAR + historyVars + extraVars(),
                     toolCallCounts = _toolCallCounts.value,
                     updatedAt = now,
+                    transcript = transcript.snapshot(),
                 )
             )
         }
@@ -328,6 +484,7 @@ internal class SessionCore<S>(
     }
 
     private suspend fun onChunk(passIndex: Int, chunk: AIResponseChunk) {
+        transcript.add(chunk)
         onAgentEvent(
             KoogEvent.ProviderChunkReceived(
                 timestampMs = currentTimeMs(),
@@ -352,6 +509,7 @@ internal class SessionCore<S>(
                 showUnlessWaiting(AgentActivity.Executing(event.toolName), event.toolName)
             is KoogEvent.ToolExecutionCompleted -> {
                 _toolCallCounts.update { it + (event.toolName to (it[event.toolName] ?: 0) + 1) }
+                transcript.addToolResult(event.toolCallId, event.toolName, event.result.toModelText())
                 if (event.result is ToolResult.Success) onToolSucceeded(event.toolName)
                 showUnlessWaiting(AgentActivity.Thinking)
             }
@@ -369,16 +527,19 @@ internal class SessionCore<S>(
         show(activity, if (_activity.value == activity) _activityDetail.value + text else text)
     }
 
-    private suspend fun isStuckOn(message: String): Boolean {
-        val stuck = config.stuckDetection ?: return false
-        val phase = _currentPhase.value
-        val input = "$phase:$message"
+    private fun isStuckOn(message: String, threshold: Int): Boolean {
+        val input = "${_currentPhase.value}:$message"
         sameInputCount = if (input == lastInput) sameInputCount + 1 else 1
         lastInput = input
-        if (sameInputCount < stuck.threshold) return false
+        if (sameInputCount < threshold) return false
 
         sameInputCount = 0
         lastInput = null
+        return true
+    }
+
+    private suspend fun showStuck(stuck: StuckDetectionConfig) {
+        val phase = _currentPhase.value
         _lastResponse.value = stuck.fallbackMessage
         show(AgentActivity.Blocked, stuck.fallbackMessage)
         dispatch(
@@ -398,7 +559,6 @@ internal class SessionCore<S>(
                 fallbackMessage = stuck.fallbackMessage,
             )
         )
-        return true
     }
 
     private suspend fun fail(e: Throwable) {
@@ -424,21 +584,27 @@ internal class SessionCore<S>(
         show(AgentActivity.Failed(e), message)
     }
 
-    private fun turnStarted(text: String) = KoogEvent.TurnStarted(
+    private fun turnStarted(text: String, messageId: String?) = KoogEvent.TurnStarted(
         timestampMs = currentTimeMs(),
         turnId = _turnId.value.toString(),
         phaseName = _currentPhase.value,
-        userMessageId = _turnId.value.toString(),
+        userMessageId = messageId.orEmpty(),
         text = text,
         attachmentCount = 0,
     )
 
-    private fun turnCompleted(response: String) = KoogEvent.TurnCompleted(
+    private fun turnCompleted(reply: ChatMessage?, replyId: String) = KoogEvent.TurnCompleted(
         timestampMs = currentTimeMs(),
         turnId = _turnId.value.toString(),
         phaseName = _currentPhase.value,
-        assistantMessageId = response,
-        toolNames = emptyList(),
+        assistantMessageId = replyId,
+        toolNames = reply?.toolCallsUsed.orEmpty(),
+    )
+
+    private fun turnCancelled() = KoogEvent.TurnCancelled(
+        timestampMs = currentTimeMs(),
+        turnId = _turnId.value.toString(),
+        phaseName = _currentPhase.value,
     )
 
     private suspend fun dispatch(event: KoogEvent) {

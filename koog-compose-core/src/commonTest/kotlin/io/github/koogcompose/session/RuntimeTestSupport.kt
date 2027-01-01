@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Turns run on real threads, so a turn that hangs has to be stopped by the clock. */
@@ -56,6 +57,7 @@ internal class Request(val index: Int, val prompt: Prompt, val tools: List<Strin
  * Streams the way the cloud providers do, with text and tool arguments split into small pieces.
  */
 internal class ScriptedModel(
+    private val finishReason: String? = null,
     private val reply: suspend (Request) -> List<MessagePart.ResponsePart>,
 ) : PromptExecutor() {
 
@@ -69,7 +71,10 @@ internal class ScriptedModel(
     }
 
     override suspend fun execute(prompt: Prompt, model: LLModel, tools: List<ToolDescriptor>): Message.Assistant =
-        Message.Assistant(answer(prompt, tools), ResponseMetaInfo.create(KoogClock.System))
+        Message.Assistant(answer(prompt, tools), usage(), finishReason)
+
+    /** Every request costs the same. */
+    private fun usage() = ResponseMetaInfo.create(KoogClock.System, inputTokensCount = 100, outputTokensCount = 10)
 
     override fun executeStreaming(
         prompt: Prompt,
@@ -87,10 +92,16 @@ internal class ScriptedModel(
                     part.args.chunked(5).forEach { emit(StreamFrame.ToolCallDelta(null, null, it, index)) }
                     emit(StreamFrame.ToolCallComplete(part.id, part.tool, part.args, index))
                 }
+                is MessagePart.Reasoning -> {
+                    part.content.forEach { text ->
+                        text.chunked(4).forEach { emit(StreamFrame.ReasoningDelta(text = it, index = index)) }
+                    }
+                    emit(StreamFrame.ReasoningComplete(part.id, part.content, part.summary, part.encrypted, index))
+                }
                 else -> Unit
             }
         }
-        emit(StreamFrame.End())
+        emit(StreamFrame.End(finishReason, usage()))
     }
 
     override suspend fun moderate(prompt: Prompt, model: LLModel) = ModerationResult(false, emptyMap())
@@ -100,12 +111,15 @@ internal class ScriptedModel(
 
 internal fun say(text: String): List<MessagePart.ResponsePart> = listOf(MessagePart.Text(text))
 
+internal fun think(text: String): List<MessagePart.ResponsePart> = listOf(MessagePart.Reasoning(listOf(text)))
+
 internal fun call(vararg tools: String): List<MessagePart.ResponsePart> =
     tools.mapIndexed { index, tool -> MessagePart.Tool.Call(id = "call-$index-$tool", tool = tool, args = "{}") }
 
 internal class TestTool(
     override val name: String,
     override val permissionLevel: PermissionLevel = PermissionLevel.SAFE,
+    override val cacheTtl: Duration? = null,
     private val onRun: suspend () -> Unit = {},
 ) : SecureTool {
     private val _runs = MutableStateFlow(0)

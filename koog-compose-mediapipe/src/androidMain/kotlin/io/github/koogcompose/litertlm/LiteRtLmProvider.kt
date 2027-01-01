@@ -11,6 +11,7 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import io.github.koogcompose.provider.AIProvider
+import io.github.koogcompose.provider.ondevice.toPlainText
 import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
@@ -161,7 +162,7 @@ public class LiteRtLmProvider(
                 KoogMessageRole.ASSISTANT -> "Assistant"
                 else -> "System"
             }
-            "$role: ${msg.content}"
+            "$role: ${msg.toPlainText()}"
         }
 
         parts.add(Content.Text(userText))
