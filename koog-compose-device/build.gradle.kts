@@ -27,6 +27,11 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
             implementation(project(":koog-compose-testing"))
         }
+        val androidUnitTest by getting {
+            dependencies {
+                implementation(libs.robolectric)
+            }
+        }
         val androidMain by getting {
             dependencies {
                 implementation(libs.play.services.location)
@@ -46,6 +51,8 @@ android {
     defaultConfig {
         minSdk = libs.versions.android.minSdk.get().toInt()
     }
+    // Robolectric needs the merged manifest and resources.
+    testOptions.unitTests.isIncludeAndroidResources = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

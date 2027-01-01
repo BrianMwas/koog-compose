@@ -49,6 +49,10 @@ jobs:
         if: runner.os == 'Linux'        # ubuntu runners ship the Android SDK
         run: ./gradlew :koog-compose-core:compileDebugKotlinAndroid --no-configuration-cache --stacktrace
 
+      - name: Device tests and sample app (Android)
+        if: runner.os == 'Linux'
+        run: ./gradlew :koog-compose-device:testDebugUnitTest :sample-app:testDebugUnitTest :sample-app:assembleDebug --no-configuration-cache --stacktrace
+
       - name: Verify iOS compilation
         if: runner.os == 'macOS'
         run: ./gradlew :koog-compose-core:compileKotlinIosSimulatorArm64 :koog-compose-testing:compileKotlinIosSimulatorArm64 --no-configuration-cache --stacktrace

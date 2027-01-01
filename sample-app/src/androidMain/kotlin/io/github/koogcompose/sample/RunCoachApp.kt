@@ -3,7 +3,6 @@ package io.github.koogcompose.sample
 import android.Manifest
 import android.content.Context
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -13,225 +12,103 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.work.WorkerParameters
-import io.github.koogcompose.device.background.BackgroundSecureTool
-import io.github.koogcompose.device.background.KoogCoroutineWorker
-import io.github.koogcompose.device.background.WorkManagerJobProvider
-import io.github.koogcompose.device.background.WorkManagerObserver
 import io.github.koogcompose.device.location.GetCurrentLocationTool
-import io.github.koogcompose.event.KoogEvent
-import io.github.koogcompose.event.KoogEventBus
-import io.github.koogcompose.event.KoogEventHandler
+import io.github.koogcompose.device.location.LocationTracker
+import io.github.koogcompose.device.notification.SessionNotifications
+import io.github.koogcompose.device.reminder.ReminderScheduler
 import io.github.koogcompose.provider.ProviderConfig
 import io.github.koogcompose.session.KoogComposeContext
-import io.github.koogcompose.session.KoogStateStore
 import io.github.koogcompose.session.PhaseSession
 import io.github.koogcompose.session.koogCompose
-import io.github.koogcompose.tool.PermissionLevel
-import io.github.koogcompose.tool.StatefulTool
-import io.github.koogcompose.tool.ToolResult
+import io.github.koogcompose.session.room.KoogRoomSession
+import io.github.koogcompose.session.room.getDatabaseBuilder
 import io.github.koogcompose.ui.components.ChatInputBar
 import io.github.koogcompose.ui.components.ChatMessageList
 import io.github.koogcompose.ui.confirmation.ConfirmationObserver
 import io.github.koogcompose.ui.confirmation.rememberDialogConfirmationHandler
 import io.github.koogcompose.ui.state.rememberChatState
-import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
-import kotlin.time.Clock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlin.time.Duration.Companion.seconds
 
 /**
- * Run Coach — the sample that backs the README's headline pitch: the agent
- * reads the device's GPS location and starts a background job (WorkManager)
- * that keeps running even if the app is backgrounded or closed. Reopen the
- * app later and the check-in status is still there, dispatched through
- * [KoogEventBus] while the app wasn't running.
+ * Run Coach: the agent works while you're not looking at it.
  *
- * Unlike the other samples, this one is Android-only — it exercises
- * `koog-compose-device`'s GPS and WorkManager integration, which have no
- * cross-platform equivalent in this repo yet.
+ * It records your route with GPS in the background, checks in every few minutes, asks for approval
+ * and answers you from the notification shade, and reminds you to recover the next morning.
+ * The conversation and the run are saved, so both are there when you come back.
+ *
+ * Android only, because it uses `koog-compose-device`.
  */
-
-// ── Run State ────────────────────────────────────────────────────────────────
-
-@Serializable
-data class RunState(
-    val runnerName: String = "",
-    val isRunning: Boolean = false,
-    val startLatitude: Double? = null,
-    val startLongitude: Double? = null,
-    val checkInStatus: String? = null,
-    val isFinished: Boolean = false,
-)
-
-// ── Tools ────────────────────────────────────────────────────────────────────
-
-/**
- * Persists the location [GetCurrentLocationTool] read into [RunState] and
- * marks the run as started. The LLM calls this after reading the raw
- * coordinates from [GetCurrentLocationTool]'s result.
- */
-class RecordRunStartTool(
-    override val stateStore: KoogStateStore<RunState>,
-) : StatefulTool<RunState>() {
-    override val name = "RecordRunStart"
-    override val description =
-        "Record the runner's name and starting GPS coordinates, marking the run as started"
-    override val permissionLevel = PermissionLevel.SAFE
-
-    override suspend fun executeInternal(args: JsonObject): ToolResult {
-        val name = args["name"]?.jsonPrimitive?.contentOrNull
-        val latitude = args["latitude"]?.jsonPrimitive?.doubleOrNull
-        val longitude = args["longitude"]?.jsonPrimitive?.doubleOrNull
-
-        stateStore.update { state ->
-            state.copy(
-                runnerName = name ?: state.runnerName,
-                startLatitude = latitude ?: state.startLatitude,
-                startLongitude = longitude ?: state.startLongitude,
-                isRunning = true,
-            )
-        }
-        return ToolResult.Success("Run started and start location recorded")
-    }
-}
-
-/**
- * The tool that survives the app closing. Schedules [RunCheckInWorker] via
- * WorkManager — [BackgroundSecureTool.execute] enqueues it and attaches a
- * [io.github.koogcompose.device.background.WorkManagerObserver] that
- * dispatches [KoogEvent.BackgroundJobStatus] as the job's state changes,
- * independent of whether this Composable (or the app) is still alive.
- */
-class StartCheckInTimerTool(
-    context: Context,
-    eventBus: KoogEventBus,
-) : BackgroundSecureTool(
-    context = context,
-    jobProvider = WorkManagerJobProvider(context, RunCheckInWorker::class.java),
-    eventBus = eventBus,
-) {
-    override val name = "StartCheckInTimer"
-    override val description =
-        "Schedule a check-in after the run has been going for a while. Runs in the " +
-            "background via WorkManager, so it still fires even if the app is closed. " +
-            "Args: delaySeconds (defaults to 30 for this demo; a real app would use minutes)."
-
-    override fun buildInputData(args: Map<String, String>): Map<String, String> {
-        val delaySeconds = args["delaySeconds"] ?: "30"
-        return mapOf(WorkManagerJobProvider.DELAY_SECONDS_KEY to delaySeconds)
-    }
-
-    // Stable unique work name (not a random UUID) so the app can re-observe this
-    // exact job after being force-closed and reopened — that's what lets the top
-    // bar show "completed" for a job that finished while the process was dead.
-    override fun resolveJobId(args: Map<String, String>): String = WORK_NAME
-
-    companion object {
-        const val WORK_NAME: String = "run_coach_check_in"
-    }
-}
-
-class FinishRunTool(
-    override val stateStore: KoogStateStore<RunState>,
-) : StatefulTool<RunState>() {
-    override val name = "FinishRun"
-    override val description = "Mark the run as finished"
-    override val permissionLevel = PermissionLevel.SAFE
-
-    override suspend fun executeInternal(args: JsonObject): ToolResult {
-        stateStore.update { it.copy(isRunning = false, isFinished = true) }
-        return ToolResult.Success("Run finished")
-    }
-}
-
-/**
- * The background job WorkManager runs. It executes on WorkManager's own
- * schedule and process — a real app would compute distance/pace from stored
- * GPS waypoints here. This demo just confirms the job ran at all, which is
- * the point: it ran independent of the app's lifecycle.
- */
-class RunCheckInWorker(
-    appContext: Context,
-    params: WorkerParameters,
-) : KoogCoroutineWorker(appContext, params) {
-    override suspend fun doWork(): Result = Result.success()
-}
 
 // ── Agent Definition ─────────────────────────────────────────────────────────
 
 fun buildRunCoachContext(
-    stateStore: KoogStateStore<RunState>,
     context: Context,
-    eventBus: KoogEventBus,
-    providerConfig: ProviderConfig = ProviderConfig.Ollama(model = "llama3.2"),
+    providerConfig: ProviderConfig,
 ): KoogComposeContext<RunState> {
-    val getLocation = GetCurrentLocationTool(context)
-    val recordRunStart = RecordRunStartTool(stateStore)
-    val startCheckIn = StartCheckInTimerTool(context, eventBus)
-    val finishRun = FinishRunTool(stateStore)
-
     val result = koogCompose<RunState> {
-        provider {
-            use(providerConfig)
-        }
+        provider { use(providerConfig) }
 
-        initialState(stateStore)
+        // With a serializer, the state is saved with the session.
+        initialState(RunState.serializer()) { RunState() }
+
+        val tracker = LocationTracker(context)
+        val getLocation = GetCurrentLocationTool(context, cacheTtl = 30.seconds)
+        val startTracker = StartGPSTrackerTool(tracker, stateStore)
+        val checkIn = CheckInReminderTool(context.applicationContext, stateStore)
+        val stopTracker = StopGPSTrackerTool(context.applicationContext, tracker, stateStore)
+        val recovery = ScheduleRecoveryReminderTool(ReminderScheduler(context), stateStore)
 
         phases {
             phase("ready", initial = true) {
                 instructions {
                     """
-                    You are a running coach. Ask the runner their name, then use
-                    ${getLocation.ref} to read their current GPS location.
-                    Once you have both, use ${recordRunStart.ref} to start the run.
-                    Then move to the running phase.
+                    You are a running coach. Ask the runner their name. When they are ready, use
+                    ${startTracker.ref} to record the route, then move to the running phase.
+                    Use ${getLocation.ref} only if they ask where they are.
+                    If a tool fails, tell the runner why and what they can do.
                     """.trimIndent()
                 }
                 tool(getLocation)
-                tool(recordRunStart)
-                onCondition("the run has started", "running")
+                tool(startTracker)
+                onCondition("the route is being recorded", "running")
             }
 
             phase("running") {
                 instructions {
-                    val state = stateStore.current
                     """
-                    ${state.runnerName}'s run is in progress, starting near
-                    (${state.startLatitude}, ${state.startLongitude}).
-                    Use ${startCheckIn.ref} once to schedule a background check-in
-                    (this keeps running even if the app is closed).
-                    Chat with the runner and encourage them. When they say they're
-                    done, use ${finishRun.ref} and move to the finished phase.
+                    ${stateStore.current.runnerName}'s run is in progress. Use ${checkIn.ref} once,
+                    with the interval they want. Keep your messages short and encouraging.
+                    When they say they are done, use ${stopTracker.ref} and move to the finished phase.
                     """.trimIndent()
                 }
-                tool(startCheckIn)
-                tool(finishRun)
-                onCondition("the run is finished", "finished")
+                tool(checkIn)
+                tool(stopTracker)
+                onCondition("the run is stopped", "finished")
             }
 
             phase("finished") {
                 instructions {
-                    val state = stateStore.current
                     """
-                    Congratulate ${state.runnerName} on finishing their run.
-                    Last background check-in status: ${state.checkInStatus ?: "none yet"}.
+                    Congratulate ${stateStore.current.runnerName}. The run was
+                    ${stateStore.current.distanceMeters} metres. Offer to set a recovery reminder for
+                    tomorrow morning with ${recovery.ref}.
                     """.trimIndent()
                 }
+                tool(recovery)
+                onCondition("they want to run again", "ready")
             }
         }
     }
@@ -239,11 +116,55 @@ fun buildRunCoachContext(
     return result as KoogComposeContext<RunState>
 }
 
+// ── The session ──────────────────────────────────────────────────────────────
+
+/** Whether the app is on screen. Set by [MainActivity]. */
+object AppVisibility {
+    @Volatile
+    var isVisible: Boolean = false
+}
+
+/** Holds the session outside of the UI, so that it goes on while the app is in the background. */
+object RunCoach {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var provider: ProviderConfig? = null
+    private var notifications: Job? = null
+
+    var currentSession: PhaseSession<RunState>? = null
+        private set
+
+    @Synchronized
+    fun session(context: Context, providerConfig: ProviderConfig): PhaseSession<RunState> {
+        currentSession?.takeIf { provider == providerConfig }?.let { return it }
+        currentSession?.cancel()
+        notifications?.cancel()
+
+        val appContext = context.applicationContext
+        val definition = buildRunCoachContext(appContext, providerConfig)
+        val session = PhaseSession(
+            context = definition,
+            executor = definition.createExecutor(),
+            sessionId = "run_coach",
+            store = store ?: KoogRoomSession.create<RunState>(getDatabaseBuilder(appContext)).also { store = it },
+            scope = scope,
+        )
+        notifications = SessionNotifications(appContext, "Run Coach", isAppVisible = { AppVisibility.isVisible })
+            .watch(session, scope)
+        provider = providerConfig
+        currentSession = session
+        return session
+    }
+
+    // One database per process.
+    private var store: io.github.koogcompose.session.SessionStore? = null
+}
+
 // ── UI ───────────────────────────────────────────────────────────────────────
 
-private val locationPermissions = listOf(
+private val permissions = listOf(
     Manifest.permission.ACCESS_FINE_LOCATION,
     Manifest.permission.ACCESS_COARSE_LOCATION,
+    Manifest.permission.POST_NOTIFICATIONS,
 )
 
 @Composable
@@ -253,72 +174,25 @@ fun RunCoachApp(
     providerConfig: ProviderConfig = ProviderConfig.Ollama(model = "llama3.2"),
 ) {
     val context = LocalContext.current
-    val eventBus = remember { KoogEventBus() }
 
-    val stateStore = remember { KoogStateStore(RunState()) }
-
-    val eventScope = rememberCoroutineScope()
-    DisposableEffect(eventBus, stateStore) {
-        val handler = object : KoogEventHandler {
-            override fun onEvent(event: KoogEvent) {
-                if (event is KoogEvent.BackgroundJobStatus) {
-                    // update is suspend; onEvent is not — hop onto a coroutine.
-                    eventScope.launch {
-                        stateStore.update { it.copy(checkInStatus = event.status) }
-                    }
-                }
-            }
-        }
-        eventBus.register(handler)
-        onDispose { eventBus.unregister(handler) }
-    }
-
-    // Re-attach to the check-in job by its stable work name. WorkManager persists
-    // finished work, so if the job completed while the app process was dead, this
-    // observer replays SUCCEEDED on reopen and the top bar shows "completed" —
-    // proving the job ran independent of the app. Must come after the handler above
-    // so the dispatched status is caught.
-    DisposableEffect(eventBus) {
-        val observer = WorkManagerObserver(
-            context = context,
-            jobId = StartCheckInTimerTool.WORK_NAME,
-            eventBus = eventBus,
-        )
-        observer.attach()
-        onDispose { observer.detach() }
-    }
-
-    var locationPermissionGranted by remember { mutableStateOf(false) }
+    var isLocationDenied by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        val results = activityResults.requestPermissions(locationPermissions)
-        locationPermissionGranted = results.values.any { it }
+        val results = activityResults.requestPermissions(permissions)
+        isLocationDenied = results[Manifest.permission.ACCESS_FINE_LOCATION] != true &&
+            results[Manifest.permission.ACCESS_COARSE_LOCATION] != true
     }
 
-    val session = remember(providerConfig) {
-        val context2 = buildRunCoachContext(
-            stateStore = stateStore,
-            context = context,
-            eventBus = eventBus,
-            providerConfig = providerConfig,
-        )
-        PhaseSession(
-            context = context2,
-            executor = context2.createExecutor(),
-            sessionId = "run_coach_${Clock.System.now().toEpochMilliseconds()}",
-        )
-    }
-
+    val session = remember(providerConfig) { RunCoach.session(context, providerConfig) }
     val chatState = rememberChatState(handle = session, context = session.context)
     val state by requireNotNull(session.appState).collectAsState()
 
-    val confirmationHandler = rememberDialogConfirmationHandler()
-    ConfirmationObserver(chatState = chatState, handler = confirmationHandler)
+    ConfirmationObserver(chatState = chatState, handler = rememberDialogConfirmationHandler())
 
     Scaffold(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding(),
-        topBar = { RunCoachTopBar(state, locationPermissionGranted) },
+        topBar = { RunCoachTopBar(state, isLocationDenied) },
         bottomBar = {
             ChatInputBar(
                 chatState = chatState,
@@ -331,14 +205,12 @@ fun RunCoachApp(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            showSystemMessages = false,
-            showToolCallMessages = true,
         )
     }
 }
 
 @Composable
-private fun RunCoachTopBar(state: RunState, locationPermissionGranted: Boolean) {
+private fun RunCoachTopBar(state: RunState, isLocationDenied: Boolean) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -347,33 +219,24 @@ private fun RunCoachTopBar(state: RunState, locationPermissionGranted: Boolean) 
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
                 text = when {
-                    state.isFinished -> "🏁 Run finished"
                     state.isRunning -> "🏃 Run in progress"
+                    state.isFinished -> "🏁 Run finished: ${state.distanceMeters} m"
                     else -> "🏃 Run Coach"
                 },
                 style = MaterialTheme.typography.titleMedium,
             )
-            if (!locationPermissionGranted) {
+            if (isLocationDenied) {
                 Text(
-                    text = "⚠️ Location permission not granted — the coach can still chat, " +
-                        "but can't read your GPS position.",
+                    text = "⚠️ Location permission not granted. The coach can chat, but can't record a route.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            if (state.startLatitude != null) {
-                Text(
-                    text = "Start: ${state.startLatitude}, ${state.startLongitude}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            state.checkInEveryMinutes?.let {
+                Text("Check-in every $it minutes", style = MaterialTheme.typography.labelSmall)
             }
-            Row {
-                Text(
-                    text = "Background check-in: ${state.checkInStatus ?: "not scheduled"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+            if (state.recoveryReminderAtMs != null) {
+                Text("Recovery reminder set for tomorrow", style = MaterialTheme.typography.labelSmall)
             }
         }
     }

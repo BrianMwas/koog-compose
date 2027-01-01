@@ -45,7 +45,16 @@ kotlin {
             implementation(compose.materialIconsExtended)
             implementation("org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose:2.8.0")
         }
-        
+
+        val androidUnitTest by getting {
+            dependencies {
+                implementation(kotlin("test-junit"))
+                implementation(project(":koog-compose-testing"))
+                implementation(libs.robolectric)
+                implementation(libs.androidx.work.testing)
+            }
+        }
+
         // iOS source sets are auto-created by default hierarchy template
         // No need to manually define iosMain or set dependsOn
     }
@@ -69,6 +78,8 @@ android {
             isMinifyEnabled = false
         }
     }
+
+    testOptions.unitTests.isIncludeAndroidResources = true
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

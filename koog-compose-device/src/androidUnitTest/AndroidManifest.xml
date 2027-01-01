@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application>
+        <service android:name="io.github.koogcompose.device.location.LocationTrackingService" />
+        <receiver android:name="io.github.koogcompose.device.reminder.ReminderReceiver" />
+        <receiver android:name="io.github.koogcompose.device.notification.SessionActionReceiver" />
+    </application>
+</manifest>

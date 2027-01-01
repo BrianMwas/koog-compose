@@ -31,6 +31,16 @@ class MainActivity : ComponentActivity() {
     // ActivityResult registry — registered once, used by koog-compose tools
     private lateinit var activityResults: KoogActivityResultRegistry
 
+    override fun onStart() {
+        super.onStart()
+        AppVisibility.isVisible = true
+    }
+
+    override fun onStop() {
+        AppVisibility.isVisible = false
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -85,9 +95,9 @@ private enum class AndroidSample(val title: String, val description: String, val
     ),
     RunCoach(
         title = "🏃 Run Coach",
-        description = "Reads GPS location and schedules a WorkManager background check-in " +
-            "that survives the app being closed.",
-        library = "Device tools (GPS), background jobs (WorkManager), KoogEventBus",
+        description = "Records your route in the background, checks in, asks for approval from a " +
+            "notification, and reminds you to recover.",
+        library = "GPS tracking, WorkManager, alarms, notifications, Room persistence, caching",
     ),
 }
 
