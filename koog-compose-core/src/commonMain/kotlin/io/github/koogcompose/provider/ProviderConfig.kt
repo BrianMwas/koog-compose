@@ -20,11 +20,19 @@ package io.github.koogcompose.provider
  */
 public sealed class ProviderConfig {
 
+    /**
+     * @property thinking Lets the model think before it replies, and shows what it thought as a
+     *   `MessagePart.Reasoning`. Takes more time and tokens. Can't be combined with a [temperature].
+     * @property thinkingBudget How many tokens it may think for, at least 1024. Only used for models up
+     *   to Claude 4.5. Later ones decide for themselves.
+     */
     public data class Anthropic(
         val apiKey: String,
         val model: String = "claude-sonnet-4-5",
         val maxTokens: Int? = null,
         val temperature: Double? = null,
+        val thinking: Boolean = false,
+        val thinkingBudget: Int = DEFAULT_THINKING_BUDGET,
     ) : ProviderConfig()
 
     public data class OpenAI(
@@ -51,12 +59,16 @@ public sealed class ProviderConfig {
      *     }
      * }
      * ```
+     *
+     * @property thinking Whether a model that can think, such as DeepSeek R1, does so before it replies.
+     *   Null leaves it to the model. Models that can't think reject true.
      */
     public data class Ollama(
         val model: String,
         val baseUrl: String = "http://localhost:11434",
         val maxTokens: Int? = null,
         val temperature: Double? = null,
+        val thinking: Boolean? = null,
     ) : ProviderConfig()
 
     /**
@@ -128,6 +140,8 @@ public sealed class ProviderConfig {
         val fallback: ProviderConfig? = null,
     ) : ProviderConfig()
 }
+
+internal const val DEFAULT_THINKING_BUDGET: Int = 4_096
 
 public enum class RouterStrategy { RoundRobin, Fallback }
 
@@ -225,7 +239,14 @@ public class AnthropicBuilder(private val apiKey: String) {
     public var model: String = "claude-sonnet-4-5"
     public var maxTokens: Int? = null
     public var temperature: Double? = null
-    public fun build(): ProviderConfig = ProviderConfig.Anthropic(apiKey, model, maxTokens, temperature)
+
+    /** @see ProviderConfig.Anthropic.thinking */
+    public var thinking: Boolean = false
+
+    /** @see ProviderConfig.Anthropic.thinkingBudget */
+    public var thinkingBudget: Int = DEFAULT_THINKING_BUDGET
+    public fun build(): ProviderConfig =
+        ProviderConfig.Anthropic(apiKey, model, maxTokens, temperature, thinking, thinkingBudget)
 }
 
 public class OpenAIBuilder(private val apiKey: String) {
@@ -240,7 +261,10 @@ public class OllamaBuilder(private val model: String) {
     public var baseUrl: String = "http://localhost:11434"
     public var maxTokens: Int? = null
     public var temperature: Double? = null
-    public fun build(): ProviderConfig = ProviderConfig.Ollama(model, baseUrl, maxTokens, temperature)
+
+    /** @see ProviderConfig.Ollama.thinking */
+    public var thinking: Boolean? = null
+    public fun build(): ProviderConfig = ProviderConfig.Ollama(model, baseUrl, maxTokens, temperature, thinking)
 }
 
 public class LiteRtLmBuilder(private val modelPath: String) {

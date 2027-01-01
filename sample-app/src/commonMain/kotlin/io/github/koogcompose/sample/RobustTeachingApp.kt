@@ -90,7 +90,7 @@ fun buildRobustTeachingSession(
             use(providerConfig)
         }
 
-        initialState { stateStore.current }
+        initialState(stateStore)
 
         phases {
             phase("teach", initial = true) {

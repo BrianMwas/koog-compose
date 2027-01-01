@@ -142,6 +142,69 @@ class PermissionManagerTest {
         deferred.await()
     }
 
+    // ── Several requests at once ────────────────────────────────────────────────
+
+    @Test
+    fun requests_areAnsweredInTheOrderTheyWereMade() = runTest {
+        val pm = PermissionManager(AuditLogger())
+        val pay = async { pm.requestApproval(TestTool("Pay", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        val delete = async { pm.requestApproval(TestTool("Delete", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        advanceUntilIdle()
+
+        assertEquals("Pay", pm.pendingConfirmation.value?.tool?.name)
+        pm.onUserConfirmed()
+        assertEquals("Delete", pm.pendingConfirmation.value?.tool?.name)
+        pm.onUserDenied()
+
+        assertTrue(pay.await())
+        assertFalse(delete.await())
+        assertFalse(pm.hasPendingConfirmation)
+    }
+
+    @Test
+    fun secondTapOnTheSamePrompt_doesNotApproveTheNextRequest() = runTest {
+        val pm = PermissionManager(AuditLogger())
+        val first = async { pm.requestApproval(TestTool("Pay", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        val second = async { pm.requestApproval(TestTool("Pay", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        advanceUntilIdle()
+        val shown = pm.pendingConfirmation.value!!
+
+        pm.onUserConfirmed(shown)
+        val secondTap = pm.onUserConfirmed(shown)
+
+        assertTrue(first.await())
+        assertTrue(secondTap is ToolResult.Denied)
+        assertTrue(pm.hasPendingConfirmation)
+        pm.onUserDenied()
+        assertFalse(second.await())
+    }
+
+    @Test
+    fun cancelledRequest_makesWayForTheNextOne() = runTest {
+        val pm = PermissionManager(AuditLogger())
+        val first = async { pm.requestApproval(TestTool("Pay", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        val second = async { pm.requestApproval(TestTool("Delete", PermissionLevel.SENSITIVE), EMPTY_ARGS) }
+        advanceUntilIdle()
+
+        first.cancel()
+        advanceUntilIdle()
+
+        assertEquals("Delete", pm.pendingConfirmation.value?.tool?.name)
+        pm.onUserConfirmed()
+        assertTrue(second.await())
+    }
+
+    @Test
+    fun clearPending_deniesEveryoneWhoIsWaiting() = runTest {
+        val pm = PermissionManager(AuditLogger())
+        val waiting = List(2) { async { pm.requestApproval(TestTool("Pay", PermissionLevel.SENSITIVE), EMPTY_ARGS) } }
+        advanceUntilIdle()
+
+        pm.clearPending()
+
+        assertEquals(listOf(false, false), waiting.map { it.await() })
+    }
+
     // ── onUserConfirmed / onUserDenied without pending ──────────────────────────
 
     @Test

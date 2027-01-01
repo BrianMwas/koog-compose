@@ -18,9 +18,14 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.coroutines.resume
+import kotlin.time.Duration
 
+/**
+ * @param cacheTtl How long a position may be reused instead of reading it again. See [SecureTool.cacheTtl].
+ */
 public class GetCurrentLocationTool(
-    context: Context
+    context: Context,
+    override val cacheTtl: Duration? = null,
 ) : SecureTool {
     private val appContext = context.applicationContext
     private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(appContext)

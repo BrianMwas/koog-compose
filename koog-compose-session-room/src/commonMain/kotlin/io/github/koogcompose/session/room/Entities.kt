@@ -15,7 +15,9 @@ public data class SessionEntity(
     val serializedStateVersion: Int = 0,
     val toolCallCountsJson: String? = null,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** The conversation as the user sees it. Null in sessions that were saved before version 3. */
+    val transcriptJson: String? = null,
 )
 
 @Entity(

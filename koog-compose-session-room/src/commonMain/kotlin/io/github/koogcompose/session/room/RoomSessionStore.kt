@@ -1,6 +1,7 @@
 package io.github.koogcompose.session.room
 
 import io.github.koogcompose.session.AgentSession
+import io.github.koogcompose.session.ChatMessage
 import io.github.koogcompose.session.SessionMessage
 import io.github.koogcompose.session.SessionStore
 import io.github.koogcompose.session.StateMigration
@@ -53,13 +54,17 @@ public class RoomSessionStore<S : Any>(
             currentPhaseName = sessionEntity.currentPhaseName,
             messageHistory = messageEntities.map { it.toSessionMessage() },
             serializedState = migratedState,
-            serializedStateVersion = effectiveMigration.schemaVersion,
+            // The session may have a migration of its own that is ahead of the one given to this store.
+            serializedStateVersion = maxOf(sessionEntity.serializedStateVersion, effectiveMigration.schemaVersion),
             contextVars = contextVarEntities.associate { it.key to it.value },
             toolCallCounts = sessionEntity.toolCallCountsJson
                 ?.let { json.decodeFromString<Map<String, Int>>(it) }
                 ?: emptyMap(),
             createdAt = sessionEntity.createdAt,
-            updatedAt = sessionEntity.updatedAt
+            updatedAt = sessionEntity.updatedAt,
+            transcript = sessionEntity.transcriptJson
+                ?.let { json.decodeFromString<List<ChatMessage>>(it) }
+                ?: emptyList(),
         )
     }
 
@@ -76,7 +81,8 @@ public class RoomSessionStore<S : Any>(
                     Json.encodeToString(session.toolCallCounts)
                 } else null,
                 createdAt = session.createdAt,
-                updatedAt = now
+                updatedAt = now,
+                transcriptJson = session.transcript.ifEmpty { null }?.let { json.encodeToString(it) },
             )
         )
 

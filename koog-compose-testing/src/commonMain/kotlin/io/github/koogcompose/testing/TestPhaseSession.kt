@@ -71,7 +71,7 @@ public class TestPhaseSession<S> internal constructor(
             syncFromSession()
             val result = runtimeSession.state.value.messages
                 .lastOrNull { message -> message.role == io.github.koogcompose.session.MessageRole.ASSISTANT }
-                ?.content
+                ?.textContent
                 ?: ""
             lastResponse = result
             result
@@ -142,7 +142,7 @@ public class TestPhaseSession<S> internal constructor(
         }
 
         val messageSummary = runtimeSession.state.value.messages.joinToString { message ->
-            "${message.role}:${message.content}"
+            "${message.role}:${message.textContent}"
         }
         error(
             "koog-compose-testing: scripted session did not settle after $MAX_DRAIN_PASSES drain cycles. " +
@@ -185,7 +185,7 @@ public fun <S> testPhaseSession(
     val executor = FakePromptExecutor.Builder()
         .apply(block)
         .build(
-            phaseCatalog = PhaseCatalog.from(context.phaseRegistry),
+            phaseCatalog = PhaseCatalog.from(context.phaseRegistry, context.toolRegistry),
             initialPhaseName = context.activePhaseName ?: context.phaseRegistry.initialPhase?.name
         )
 

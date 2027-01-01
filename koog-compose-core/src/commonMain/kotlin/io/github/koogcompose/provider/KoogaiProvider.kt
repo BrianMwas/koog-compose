@@ -9,12 +9,11 @@ import ai.koog.prompt.executor.cached.CachedPromptExecutor
 import ai.koog.prompt.executor.clients.LLMClient
 import ai.koog.prompt.executor.clients.LLMClientException
 import ai.koog.prompt.executor.clients.anthropic.AnthropicClientSettings
-import ai.koog.prompt.executor.clients.anthropic.AnthropicLLMClient
 import ai.koog.prompt.executor.clients.anthropic.AnthropicModels
 import ai.koog.prompt.executor.clients.modelsById
 import ai.koog.prompt.executor.clients.openai.OpenAIClientSettings
-import ai.koog.prompt.executor.clients.openai.OpenAILLMClient
 import ai.koog.prompt.executor.clients.openai.OpenAIModels
+import ai.koog.prompt.executor.clients.openai.base.AbstractOpenAILLMClient
 import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import ai.koog.prompt.executor.model.PromptExecutor
 import ai.koog.prompt.executor.ollama.client.OllamaClient
@@ -27,7 +26,6 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.MessagePart
 import ai.koog.prompt.message.RequestMetaInfo
 import ai.koog.prompt.message.ResponseMetaInfo
-import ai.koog.prompt.params.LLMParams
 import ai.koog.prompt.streaming.StreamFrame
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.GuardedTool
@@ -36,19 +34,17 @@ import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
 import io.github.koogcompose.session.KoogComposeContext
+import io.github.koogcompose.session.MessagePart as ChatMessagePart
 import io.github.koogcompose.session.MessageRole
-import io.github.koogcompose.session.ToolMessageKind
+import io.github.koogcompose.session.toJsonObjectOrEmpty
+import io.github.koogcompose.session.toMessagePart
 import io.github.koogcompose.tool.SecureTool
 import io.github.koogcompose.tool.toKoogTool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonNamingStrategy
 import ai.koog.utils.time.KoogClock
 
 internal class KoogAIProvider<S>(
@@ -137,36 +133,18 @@ internal class KoogAIProvider<S>(
     ): Prompt {
         return prompt(
             id = "koog-compose",
-            params = buildPromptParams(providerConfig)
+            params = modelParams(
+                settings = context.config.llmParams,
+                provider = providerConfig,
+                // The thinking before a tool call isn't part of this history.
+                continuesWithoutThinking = history.lastOrNull()?.role == MessageRole.TOOL,
+            )
         ) {
             if (systemPrompt.isNotBlank()) {
                 system(systemPrompt)
             }
             messages(history.map(ChatMessage::toKoogMessage))
         }
-    }
-
-    private fun buildPromptParams(providerConfig: ProviderConfig): LLMParams {
-        val configParams = context.config.llmParams
-        val additionalProperties = buildMap<String, JsonElement> {
-            configParams?.topP?.let { put("top_p", JsonPrimitive(it)) }
-            configParams?.topK?.let { put("top_k", JsonPrimitive(it)) }
-            if (!configParams?.stopSequences.isNullOrEmpty()) {
-                put(
-                    "stop",
-                    buildJsonArray {
-                        configParams.stopSequences.forEach { add(JsonPrimitive(it)) }
-                    }
-                )
-            }
-        }.ifEmpty { null }
-
-        val defaults = providerConfig.generationDefaults()
-        return LLMParams(
-            temperature = configParams?.temperature ?: defaults.temperature,
-            maxTokens = configParams?.maxTokens ?: defaults.maxTokens,
-            additionalProperties = additionalProperties
-        )
     }
 
     private fun providerAttempts(config: ProviderConfig): List<ProviderConfig> = when (config) {
@@ -204,17 +182,9 @@ public fun buildExecutor(config: ProviderConfig): PromptExecutor {
 }
 
 internal fun buildClientForProvider(config: ProviderConfig): LLMClient = when (config) {
-    is ProviderConfig.OpenAI -> OpenAILLMClient(
-        apiKey = config.apiKey,
-        settings = OpenAIClientSettings(baseUrl = normalizeOpenAIBaseUrl(config.baseUrl)),
-        httpClientFactory = KtorKoogHttpClient.Factory()
-    )
+    is ProviderConfig.OpenAI -> openAIClient(config)
 
-    is ProviderConfig.Anthropic -> AnthropicLLMClient(
-        apiKey = config.apiKey,
-        settings = AnthropicClientSettings(),
-        httpClientFactory = KtorKoogHttpClient.Factory()
-    )
+    is ProviderConfig.Anthropic -> claudeClient(config)
 
     is ProviderConfig.Ollama -> OllamaClient(
         httpClientFactory = KtorKoogHttpClient.Factory(),
@@ -231,6 +201,44 @@ internal fun buildClientForProvider(config: ProviderConfig): LLMClient = when (c
             "framework will route through OnDeviceProvider automatically."
     )
     is ProviderConfig.Router -> error("Nested routers are not supported")
+}
+
+private fun openAIClient(config: ProviderConfig.OpenAI): LLMClient {
+    val settings = OpenAIClientSettings(baseUrl = normalizeOpenAIBaseUrl(config.baseUrl))
+    val httpClient = AbstractOpenAILLMClient.createConfiguredHttpClient(
+        apiKey = config.apiKey,
+        settings = settings,
+        httpClientFactory = KtorKoogHttpClient.Factory(),
+        clientName = "OpenAI",
+    )
+    return OpenAICompatibleClient(settings, httpClient)
+}
+
+internal fun claudeClient(
+    config: ProviderConfig.Anthropic,
+    baseUrl: String = AnthropicClientSettings().baseUrl,
+): LLMClient {
+    val model = resolveModel(config)
+    val settings = AnthropicClientSettings(
+        // koog refuses models that came out after it did.
+        modelVersionsMap = mapOf(model to model.id) + AnthropicClientSettings().modelVersionsMap,
+        baseUrl = baseUrl,
+    )
+    val timeouts = settings.timeoutConfig
+    val httpClient = KtorKoogHttpClient.Factory().create(
+        clientName = "Anthropic",
+        baseUrl = settings.baseUrl,
+        headers = mapOf("x-api-key" to config.apiKey, "anthropic-version" to settings.apiVersion),
+        requestTimeoutMillis = timeouts.requestTimeoutMillis,
+        connectTimeoutMillis = timeouts.connectTimeoutMillis,
+        socketTimeoutMillis = timeouts.socketTimeoutMillis,
+        json = Json {
+            ignoreUnknownKeys = true
+            explicitNulls = false
+            namingStrategy = JsonNamingStrategy.SnakeCase
+        },
+    )
+    return ClaudeClient(settings, httpClient)
 }
 
 internal fun normalizeOpenAIBaseUrl(baseUrl: String): String =
@@ -289,8 +297,8 @@ internal fun buildKoogToolRegistry(tools: List<SecureTool>): ToolRegistry {
 private fun ChatMessage.toKoogMessage(): Message = when (role) {
     MessageRole.USER -> {
         val parts = buildList<MessagePart.RequestPart> {
-            if (content.isNotBlank()) {
-                add(MessagePart.Text(content))
+            if (textContent.isNotBlank()) {
+                add(MessagePart.Text(textContent))
             }
             addAll(attachments.map(Attachment::toKoogContentPart))
         }
@@ -298,35 +306,37 @@ private fun ChatMessage.toKoogMessage(): Message = when (role) {
     }
 
     MessageRole.ASSISTANT ->
-        Message.Assistant(content, ResponseMetaInfo.create(KoogClock.System))
+        Message.Assistant(textContent, ResponseMetaInfo.create(KoogClock.System))
 
     MessageRole.SYSTEM ->
-        Message.System(content, RequestMetaInfo.create(KoogClock.System))
+        Message.System(textContent, RequestMetaInfo.create(KoogClock.System))
 
     // koog 1.0.0: tool calls/results are MessagePart.Tool.* carried inside an
     // assistant (call) or user (result) message, not standalone Message.Tool types.
-    MessageRole.TOOL -> when (toolKind) {
-        ToolMessageKind.CALL -> Message.Assistant(
+    MessageRole.TOOL -> when (val part = parts.firstOrNull()) {
+        is ChatMessagePart.ToolCall -> Message.Assistant(
             MessagePart.Tool.Call(
-                id = toolCallId,
-                tool = toolName ?: "unknown_tool",
-                args = content,
+                id = part.id,
+                tool = part.toolName,
+                args = part.args.toString(),
             ),
             metaInfo = ResponseMetaInfo.create(KoogClock.System),
         )
 
-        ToolMessageKind.RESULT, null -> Message.User(
+        is ChatMessagePart.ToolResult -> Message.User(
             MessagePart.Tool.Result(
-                id = toolCallId,
-                tool = toolName ?: "unknown_tool",
-                output = content,
+                id = part.id,
+                tool = part.toolName,
+                output = part.result,
             ),
             metaInfo = RequestMetaInfo.create(KoogClock.System),
         )
+
+        else -> error("koog-compose: The tool message '$id' has neither a call nor a result.")
     }
 }
 
-private fun Attachment.toKoogContentPart(): MessagePart.Attachment = when (this) {
+internal fun Attachment.toKoogContentPart(): MessagePart.Attachment = when (this) {
     is Attachment.Image -> MessagePart.Attachment(
         AttachmentSource.Image(
             content = AttachmentContent.URL(uri),
@@ -360,21 +370,21 @@ private fun List<ChatMessage>.withPendingAttachments(attachments: List<Attachmen
 
     return mapIndexed { index, message ->
         if (index == lastUserIndex) {
-            message.copy(attachments = message.attachments + attachments)
+            message.copy(parts = message.parts + attachments.map(Attachment::toMessagePart))
         } else {
             message
         }
     }
 }
 
-private fun StreamFrame.toAIResponseChunk(): AIResponseChunk? = when (this) {
+internal fun StreamFrame.toAIResponseChunk(): AIResponseChunk? = when (this) {
     is StreamFrame.TextDelta -> AIResponseChunk.TextDelta(text)
     is StreamFrame.TextComplete -> AIResponseChunk.TextComplete(text)
-    is StreamFrame.ReasoningDelta -> text?.let(AIResponseChunk::ReasoningDelta)
+    is StreamFrame.ReasoningDelta -> (text ?: summary)?.let(AIResponseChunk::ReasoningDelta)
     is StreamFrame.ToolCallComplete -> AIResponseChunk.ToolCallRequest(
         toolCallId = id,
         toolName = name,
-        args = content.toJsonObjectSafe()
+        args = content.toJsonObjectOrEmpty()
     )
 
     is StreamFrame.End -> AIResponseChunk.End
@@ -405,19 +415,8 @@ internal fun ProviderConfig.generationDefaults(): GenerationDefaults = when (thi
         ?: GenerationDefaults(temperature = null, maxTokens = null)
 }
 
-private fun String.toJsonObjectSafe(): JsonObject = try {
-    koogProviderJson.parseToJsonElement(this) as? JsonObject ?: buildJsonObject { }
-} catch (_: Exception) {
-    buildJsonObject { }
-}
-
 private fun String.inferFormat(defaultFormat: String): String {
     val sanitized = substringBefore('?').substringBefore('#')
     val extension = sanitized.substringAfterLast('.', missingDelimiterValue = "")
     return extension.takeIf { it.isNotBlank() } ?: defaultFormat
-}
-
-private val koogProviderJson = Json {
-    ignoreUnknownKeys = true
-    explicitNulls = false
 }

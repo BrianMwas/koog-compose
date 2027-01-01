@@ -4,6 +4,7 @@ import ai.koog.agents.core.tools.Tool
 import ai.koog.agents.core.tools.ToolDescriptor
 import ai.koog.agents.core.tools.ToolParameterDescriptor
 import ai.koog.agents.core.tools.ToolParameterType
+import ai.koog.serialization.JSONSerializer
 import ai.koog.serialization.KSerializerTypeToken
 import ai.koog.serialization.annotations.InternalKoogSerializationApi
 import io.github.koogcompose.observability.EventSink
@@ -38,14 +39,30 @@ internal fun SecureTool.toKoogTool(): Tool<JsonObject, String> {
         descriptor = descriptor
     ) {
         override suspend fun execute(args: JsonObject): String {
-            return when (val result = this@toKoogTool.execute(args)) {
-                is ToolResult.Success -> result.output
-                is ToolResult.Denied -> "Denied: ${result.reason}"
-                is ToolResult.Failure -> "Error: ${result.message}"
-                is ToolResult.Structured<*> -> result.toJson()
-            }
+            return this@toKoogTool.execute(args).toModelText()
         }
+
+        // By default koog JSON-encodes the text, which wraps it in quotes and escapes its line breaks.
+        override fun encodeResultToString(result: String, serializer: JSONSerializer): String = result
     }
+}
+
+private const val DENIED_PREFIX = "Denied: "
+private const val FAILURE_PREFIX = "Error: "
+
+/** What the model is told about this result. [toolResultOf] is the reverse. */
+internal fun ToolResult.toModelText(): String = when (this) {
+    is ToolResult.Success -> output
+    is ToolResult.Denied -> DENIED_PREFIX + reason
+    is ToolResult.Failure -> FAILURE_PREFIX + message
+    is ToolResult.Structured<*> -> toJson()
+}
+
+/** Recovers the outcome of a tool from the text the model was given, which is all that koog reports. */
+internal fun toolResultOf(modelText: String): ToolResult = when {
+    modelText.startsWith(DENIED_PREFIX) -> ToolResult.Denied(modelText.removePrefix(DENIED_PREFIX))
+    modelText.startsWith(FAILURE_PREFIX) -> ToolResult.Failure(modelText.removePrefix(FAILURE_PREFIX))
+    else -> ToolResult.Success(modelText)
 }
 
 /**

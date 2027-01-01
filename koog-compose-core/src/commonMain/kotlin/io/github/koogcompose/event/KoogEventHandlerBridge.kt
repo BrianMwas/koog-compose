@@ -1,8 +1,27 @@
 package io.github.koogcompose.event
 
 import ai.koog.agents.features.eventHandler.feature.EventHandlerConfig
+import ai.koog.serialization.JSONPrimitive
+import io.github.koogcompose.tool.SecureTool
 import io.github.koogcompose.tool.ToolResult
+import io.github.koogcompose.tool.toolResultOf
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Clock
+
+internal fun confirmationRequested(
+    tool: SecureTool,
+    args: JsonObject,
+    turnId: String,
+    phaseName: String?,
+): KoogEvent = KoogEvent.ToolConfirmationRequested(
+    timestampMs = Clock.System.now().toEpochMilliseconds(),
+    turnId = turnId,
+    phaseName = phaseName,
+    toolCallId = null,
+    toolName = tool.name,
+    permissionLevel = tool.permissionLevel,
+    confirmationMessage = tool.confirmationMessage(args),
+)
 
 /**
  * Installs the Koog [EventHandler] feature into a FeatureContext block and maps
@@ -19,6 +38,19 @@ internal fun EventHandlerConfig.installKoogEventHandlers(
     phaseName: () -> String?,
     turnIdProvider: () -> String,
 ) {
+    suspend fun dispatchToolFailure(toolName: String, toolCallId: String?, message: String) {
+        eventHandlers.dispatch(
+            KoogEvent.ToolExecutionCompleted(
+                timestampMs = Clock.System.now().toEpochMilliseconds(),
+                turnId = turnIdProvider(),
+                phaseName = phaseName(),
+                toolCallId = toolCallId,
+                toolName = toolName,
+                result = ToolResult.Failure(message),
+            )
+        )
+    }
+
     onToolCallStarting { eventContext ->
         runCatching {
             eventHandlers.dispatch(
@@ -26,7 +58,7 @@ internal fun EventHandlerConfig.installKoogEventHandlers(
                     timestampMs = Clock.System.now().toEpochMilliseconds(),
                     turnId = turnIdProvider(),
                     phaseName = phaseName(),
-                    toolCallId = null,
+                    toolCallId = eventContext.toolCallId,
                     toolName = eventContext.toolName,
                     args = eventContext.toolArgs
                         .let { kotlinx.serialization.json.Json.parseToJsonElement(it.toString()) }
@@ -39,7 +71,6 @@ internal fun EventHandlerConfig.installKoogEventHandlers(
 
     onToolCallCompleted { eventContext ->
         runCatching {
-            val result = ToolResult.Success(eventContext.toolResult.toString())
             eventHandlers.dispatch(
                 KoogEvent.ToolExecutionCompleted(
                     timestampMs = Clock.System.now().toEpochMilliseconds(),
@@ -47,10 +78,18 @@ internal fun EventHandlerConfig.installKoogEventHandlers(
                     phaseName = phaseName(),
                     toolCallId = eventContext.toolCallId,
                     toolName = eventContext.toolName,
-                    result = result,
+                    result = toolResultOf((eventContext.toolResult as? JSONPrimitive)?.content.orEmpty()),
                 )
             )
         }
+    }
+
+    onToolValidationFailed { eventContext ->
+        dispatchToolFailure(eventContext.toolName, eventContext.toolCallId, eventContext.message)
+    }
+
+    onToolCallFailed { eventContext ->
+        dispatchToolFailure(eventContext.toolName, eventContext.toolCallId, eventContext.message)
     }
 
     onAgentCompleted { eventContext ->

@@ -23,6 +23,7 @@ internal class GuardedTool(
     private val userId: String? = null,
     private val sessionId: String = "",
     private val eventSink: EventSink = NoOpEventSink,
+    private val cache: ToolResultCache = ToolResultCache(),
 ) : SecureTool by delegate {
 
     override suspend fun execute(args: JsonObject): ToolResult {
@@ -34,7 +35,20 @@ internal class GuardedTool(
             is ValidationResult.Valid -> Unit
         }
 
-        // 1. Guardrail check (rate limits, allowlists)
+        // 1. A recent result — the user already allowed this very call, and nothing runs again
+        cache.find(delegate, args)?.let { hit ->
+            eventSink.emit(
+                AgentEvent.ToolCacheHit(
+                    sessionId = sessionId,
+                    toolName  = delegate.name,
+                    args      = args,
+                    ageMs     = hit.ageMs,
+                )
+            )
+            return hit.result
+        }
+
+        // 2. Guardrail check (rate limits, allowlists)
         val denial = enforcer.validate(delegate.name, args, userId)
         if (denial != null) {
             eventSink.emit(
@@ -47,7 +61,7 @@ internal class GuardedTool(
             return denial
         }
 
-        // 2. Permission gate — SENSITIVE/CRITICAL require confirmation
+        // 3. Permission gate — SENSITIVE/CRITICAL require confirmation
         if (delegate.permissionLevel != PermissionLevel.SAFE) {
             val confirmed = enforcer.requestConfirmation(
                 tool = delegate,
@@ -65,8 +79,9 @@ internal class GuardedTool(
             }
         }
 
-        // 3. Execute and emit ToolCalled regardless of success/failure
+        // 4. Execute and emit ToolCalled regardless of success/failure
         val result = delegate.execute(args)
+        cache.store(delegate, args, result)
         eventSink.emit(
             AgentEvent.ToolCalled(
                 sessionId = sessionId,

@@ -53,29 +53,9 @@ public object ToolRefResolver {
         strict: Boolean = true
     ): String {
         val unresolved = mutableListOf<String>()
-
-        // First pass: resolve typed refs «tool-ref:T»
-        var result = TYPED_TOOL_REF_REGEX.replace(instructions) { match ->
-            val typeName = match.groupValues[1]
-            val tool = registry.findBySimpleName(typeName)
-            if (tool != null) {
-                tool.toInlineSchema()
-            } else {
-                unresolved.add(typeName)
-                if (strict) match.value else "[${typeName} ⚠ not registered]"
-            }
-        }
-
-        // Second pass: resolve string refs [ToolName]
-        result = TOOL_REF_REGEX.replace(result) { match ->
-            val toolName = match.groupValues[1]
-            val tool = registry.findBySimpleName(toolName)
-            if (tool != null) {
-                tool.toInlineSchema()
-            } else {
-                unresolved.add(toolName)
-                if (strict) match.value else "[${toolName} ⚠ not registered]"
-            }
+        val result = expand(instructions, registry) { name, reference ->
+            unresolved.add(name)
+            if (strict) reference else "[$name ⚠ not registered]"
         }
 
         if (strict && unresolved.isNotEmpty()) {
@@ -90,6 +70,27 @@ public object ToolRefResolver {
         }
 
         return result
+    }
+
+    /**
+     * Resolves the references in [instructions] that name a registered tool, and leaves the rest as is.
+     *
+     * For text that is put together while the agent runs. It can contain app data, in which a word in
+     * brackets isn't a reference.
+     */
+    internal fun resolveKnown(instructions: String, registry: ToolRegistry): String =
+        expand(instructions, registry) { _, reference -> reference }
+
+    private fun expand(
+        instructions: String,
+        registry: ToolRegistry,
+        onUnknown: (name: String, reference: String) -> String,
+    ): String {
+        val expandMatch = { match: MatchResult ->
+            val name = match.groupValues[1]
+            registry.findBySimpleName(name)?.toInlineSchema() ?: onUnknown(name, match.value)
+        }
+        return TOOL_REF_REGEX.replace(TYPED_TOOL_REF_REGEX.replace(instructions, expandMatch), expandMatch)
     }
 
     /**

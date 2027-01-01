@@ -23,8 +23,10 @@ internal class SessionStoreChatHistoryProvider(
 ) : ChatHistoryProvider {
 
     override suspend fun load(conversationId: String): List<Message> {
-        val session = store.load(sessionId) ?: return emptyList()
-        return session.messageHistory.mapNotNull { it.toKoogMessage() }
+        val messages = store.load(sessionId)?.messageHistory.orEmpty().toKoogMessages()
+        // Models expect the user to speak first, which isn't so when the app started the conversation.
+        val startsWithAssistant = messages.firstOrNull { it !is Message.System } is Message.Assistant
+        return if (startsWithAssistant) listOf(proactiveTurnMessage()) + messages else messages
     }
 
     override suspend fun store(
@@ -32,21 +34,19 @@ internal class SessionStoreChatHistoryProvider(
         messages: List<Message>,
     ) {
         val existing = store.load(sessionId)
-        val sessionMessages = messages.flatMap { it.toSessionMessage() }
+        val sessionMessages = messages
+            .filterNot { it is Message.User && it.textContent() == PROACTIVE_TURN_MESSAGE }
+            .flatMap { it.toSessionMessage() }
         val now = currentTimeMs()
 
         store.save(
             sessionId,
-            AgentSession(
-                sessionId              = sessionId,
-                currentPhaseName       = existing?.currentPhaseName ?: "",
-                messageHistory         = sessionMessages,
-                serializedState        = existing?.serializedState,
-                serializedStateVersion = existing?.serializedStateVersion ?: 0,
-                contextVars            = existing?.contextVars ?: emptyMap(),
-                toolCallCounts         = existing?.toolCallCounts ?: emptyMap(),
-                createdAt              = existing?.createdAt ?: now,
-                updatedAt              = now,
+            existing?.copy(messageHistory = sessionMessages, updatedAt = now) ?: AgentSession(
+                sessionId        = sessionId,
+                currentPhaseName = "",
+                messageHistory   = sessionMessages,
+                createdAt        = now,
+                updatedAt        = now,
             )
         )
     }
@@ -68,7 +68,35 @@ internal class SessionStoreChatHistoryProvider(
     }
 }
 
+/**
+ * Stands in for the user's message in a turn that the app started by itself. The model has to be sent
+ * something, but the user never wrote it, so it isn't stored.
+ */
+internal const val PROACTIVE_TURN_MESSAGE: String =
+    "[The app resumed this conversation. The user has not written anything new.]"
+
+private fun proactiveTurnMessage(): Message =
+    Message.User(PROACTIVE_TURN_MESSAGE, RequestMetaInfo.create(KoogClock.System))
+
 // ── Message conversion ────────────────────────────────────────────────────────
+
+/**
+ * Joins the rows of one message back together, the reverse of [toSessionMessage]. Models reject a
+ * history in which the calls of one reply, or their results, are spread over several messages.
+ */
+private fun List<SessionMessage>.toKoogMessages(): List<Message> =
+    mapNotNull { it.toKoogMessage() }.fold(emptyList()) { messages, next ->
+        val last = messages.lastOrNull()
+        when {
+            last is Message.Assistant && next is Message.Assistant ->
+                messages.dropLast(1) + last.copy(parts = last.parts + next.parts)
+            last is Message.User && next is Message.User && last.isToolResults() && next.isToolResults() ->
+                messages.dropLast(1) + last.copy(parts = last.parts + next.parts)
+            else -> messages + next
+        }
+    }
+
+private fun Message.User.isToolResults(): Boolean = parts.all { it is MessagePart.Tool.Result }
 
 private fun SessionMessage.toKoogMessage(): Message? {
     val reqMeta  = RequestMetaInfo.create(KoogClock.System)
@@ -77,6 +105,7 @@ private fun SessionMessage.toKoogMessage(): Message? {
     return when (role) {
         "user"        -> Message.User(content = content, metaInfo = reqMeta)
         "assistant"   -> Message.Assistant(content = content, metaInfo = respMeta)
+        "reasoning"   -> Message.Assistant(MessagePart.Reasoning(content = listOf(content)), metaInfo = respMeta)
         "system"      -> Message.System(content = content, metaInfo = reqMeta)
         // koog 1.0.0: tool calls/results are MessagePart.Tool.* parts, not standalone
         // messages. A tool call rides in an assistant message; a tool result in a user message.
@@ -118,6 +147,9 @@ private fun Message.toSessionMessage(): List<SessionMessage> = when (this) {
     is Message.Assistant -> parts.mapNotNull { part ->
         when (part) {
             is MessagePart.Text -> SessionMessage(role = "assistant", content = part.text)
+            // Without the signature: providers that sign it only need it until the turn is over.
+            is MessagePart.Reasoning -> SessionMessage(role = "reasoning", content = part.content.joinToString("\n"))
+                .takeIf { it.content.isNotBlank() }
             is MessagePart.Tool.Call -> SessionMessage(
                 role       = "tool_call",
                 content    = part.args,

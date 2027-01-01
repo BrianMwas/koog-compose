@@ -2,6 +2,7 @@ package io.github.koogcompose.session
 
 import io.github.koogcompose.event.KoogEvent
 import io.github.koogcompose.provider.AIProvider
+import io.github.koogcompose.provider.resolveModel
 import io.github.koogcompose.security.AuditLogger
 import io.github.koogcompose.security.PermissionCheckResult
 import io.github.koogcompose.security.PermissionManager
@@ -24,77 +25,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-
-/**
- * Represents the role of a message in the conversation.
- */
-public enum class MessageRole {
-    USER,
-    ASSISTANT,
-    SYSTEM,
-    TOOL
-}
-
-/**
- * Distinguishes between a tool call request and its result.
- */
-public enum class ToolMessageKind {
-    CALL,
-    RESULT
-}
-
-/**
- * The current state of a [ChatMessage].
- */
-public enum class MessageState {
-    SENDING,
-    STREAMING,
-    COMPLETE,
-    ERROR
-}
-
-/**
- * Represents an attachment (image, file, or audio) in the conversation.
- * Contains both data metadata for the LLM and display metadata for the UI.
- */
-public sealed class Attachment {
-    public abstract val uri: String
-    public abstract val displayName: String
-
-    public data class Image(
-        override val uri: String,
-        override val displayName: String = "Image",
-    ) : Attachment()
-
-    public data class Document(
-        override val uri: String,
-        override val displayName: String,
-        val mimeType: String,
-        val sizeBytes: Long? = null,
-    ) : Attachment()
-
-    public data class Audio(
-        override val uri: String,
-        override val displayName: String = "Voice message",
-        val durationMs: Long? = null,
-    ) : Attachment()
-}
-
-/**
- * A message within a [ChatSession].
- */
-public data class ChatMessage(
-    val id: String,
-    val role: MessageRole,
-    val content: String,
-    val state: MessageState = MessageState.COMPLETE,
-    val attachments: List<Attachment> = emptyList(),
-    val toolCallsUsed: List<String> = emptyList(),
-    val toolName: String? = null,
-    val toolCallId: String? = null,
-    val toolKind: ToolMessageKind? = null,
-    val timestampMs: Long,
-)
 
 /**
  * Chunks of data received during streaming from an [AIProvider].
@@ -222,7 +152,7 @@ public open class ChatSession(
                 activePhaseName = _currentContext.value.activePhaseName,
             )
         }
-        send(lastUser.content, lastUser.attachments)
+        send(lastUser.textContent, lastUser.attachments)
     }
 
     public open fun clearHistory(): Unit {
@@ -256,21 +186,20 @@ public open class ChatSession(
     }
 
     private suspend fun processTurn(text: String, attachments: List<Attachment>): Unit {
+        val startedAtMs = currentTimeMs()
         val userMessage = ChatMessage(
             id = idGenerator(),
             role = MessageRole.USER,
-            content = text,
-            state = MessageState.COMPLETE,
-            attachments = attachments,
-            timestampMs = currentTimeMs(),
+            parts = messageParts(text, attachments),
+            createdAt = startedAtMs,
         )
         val assistantMessageId = idGenerator()
         val assistantMessage = ChatMessage(
             id = assistantMessageId,
             role = MessageRole.ASSISTANT,
-            content = "",
+            parts = emptyList(),
+            createdAt = startedAtMs,
             state = MessageState.STREAMING,
-            timestampMs = currentTimeMs(),
         )
         val turnId = assistantMessageId
 
@@ -295,14 +224,16 @@ public open class ChatSession(
             )
         )
 
-        val assistantContent = StringBuilder()
+        // One list per pass: what is said before and after a tool call are separate parts.
+        var earlierParts = emptyList<MessagePart>()
         val toolsUsed = mutableListOf<String>()
         var passIndex = 0
 
         try {
             while (true) {
                 passIndex += 1
-                val passBuffer = StringBuilder()
+                var parts = emptyList<MessagePart>()
+                var hasOpenText = false
                 val requestedTools = mutableListOf<AIResponseChunk.ToolCallRequest>()
                 val phaseName = _currentContext.value.activePhaseName
 
@@ -336,20 +267,21 @@ public open class ChatSession(
 
                         when (chunk) {
                             is AIResponseChunk.TextDelta -> {
-                                passBuffer.append(chunk.text)
-                                updateStreamingContent(
-                                    messageId = assistantMessageId,
-                                    content = assistantContent.toString() + passBuffer,
-                                )
+                                parts = parts.plusText(chunk.text)
+                                hasOpenText = true
+                                updateReply(assistantMessageId, earlierParts + parts)
                             }
 
                             is AIResponseChunk.TextComplete -> {
-                                passBuffer.clear()
-                                passBuffer.append(chunk.text)
-                                updateStreamingContent(
-                                    messageId = assistantMessageId,
-                                    content = assistantContent.toString() + passBuffer,
-                                )
+                                // Repeats the deltas, unless the provider didn't send any.
+                                if (!hasOpenText) parts = parts.plusText(chunk.text)
+                                hasOpenText = false
+                                updateReply(assistantMessageId, earlierParts + parts)
+                            }
+
+                            is AIResponseChunk.ReasoningDelta -> {
+                                parts = parts.plusReasoning(chunk.text)
+                                updateReply(assistantMessageId, earlierParts + parts)
                             }
 
                             is AIResponseChunk.ToolCallRequest -> {
@@ -360,7 +292,6 @@ public open class ChatSession(
                                 throw ProviderStreamException(chunk.message)
                             }
 
-                            is AIResponseChunk.ReasoningDelta,
                             AIResponseChunk.End -> Unit
                         }
                     }
@@ -386,7 +317,7 @@ public open class ChatSession(
                     throw error
                 }
 
-                assistantContent.append(passBuffer)
+                earlierParts = earlierParts + parts
 
                 if (requestedTools.isEmpty()) {
                     break
@@ -405,8 +336,12 @@ public open class ChatSession(
 
             finalizeMessage(
                 messageId = assistantMessageId,
-                finalContent = assistantContent.toString(),
                 toolsUsed = toolsUsed,
+                metadata = MessageMetadata(
+                    model = resolveModel(_currentContext.value.providerConfig).id,
+                    latencyMs = currentTimeMs() - startedAtMs,
+                    finishReason = FinishReason.STOP,
+                ),
             )
             emitEvent(
                 KoogEvent.TurnCompleted(
@@ -454,11 +389,8 @@ public open class ChatSession(
             ChatMessage(
                 id = idGenerator(),
                 role = MessageRole.TOOL,
-                content = request.args.toString(),
-                toolName = request.toolName,
-                toolCallId = request.toolCallId,
-                toolKind = ToolMessageKind.CALL,
-                timestampMs = currentTimeMs(),
+                parts = listOf(MessagePart.ToolCall(request.toolCallId.orEmpty(), request.toolName, request.args)),
+                createdAt = currentTimeMs(),
             )
         )
 
@@ -611,34 +543,30 @@ public open class ChatSession(
             ChatMessage(
                 id = idGenerator(),
                 role = MessageRole.TOOL,
-                content = toolResultPayload(result),
-                toolName = request.toolName,
-                toolCallId = request.toolCallId,
-                toolKind = ToolMessageKind.RESULT,
-                timestampMs = currentTimeMs(),
+                parts = listOf(
+                    MessagePart.ToolResult(request.toolCallId.orEmpty(), request.toolName, toolResultPayload(result))
+                ),
+                createdAt = currentTimeMs(),
             )
         )
     }
 
-    private fun updateStreamingContent(messageId: String, content: String): Unit {
+    private fun updateReply(messageId: String, parts: List<MessagePart>): Unit {
         _state.update { current ->
+            val messages = current.messages.map { message ->
+                if (message.id == messageId) message.copy(parts = parts) else message
+            }
             current.copy(
-                streamingContent = content,
-                messages = current.messages.map { message ->
-                    if (message.id == messageId) {
-                        message.copy(content = content)
-                    } else {
-                        message
-                    }
-                },
+                streamingContent = messages.first { it.id == messageId }.textContent,
+                messages = messages,
             )
         }
     }
 
     private fun finalizeMessage(
         messageId: String,
-        finalContent: String,
         toolsUsed: List<String>,
+        metadata: MessageMetadata,
     ): Unit {
         _state.update { current ->
             current.copy(
@@ -647,9 +575,9 @@ public open class ChatSession(
                 messages = current.messages.map { message ->
                     if (message.id == messageId) {
                         message.copy(
-                            content = finalContent,
                             state = MessageState.COMPLETE,
                             toolCallsUsed = toolsUsed,
+                            metadata = metadata,
                         )
                     } else {
                         message

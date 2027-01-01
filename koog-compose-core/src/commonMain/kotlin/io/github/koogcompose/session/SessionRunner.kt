@@ -1,36 +1,26 @@
 package io.github.koogcompose.session
 
-import ai.koog.agents.core.agent.AIAgent
 import ai.koog.prompt.dsl.prompt
 import ai.koog.prompt.executor.model.PromptExecutor
-import io.github.koogcompose.event.EventHandlers
 import io.github.koogcompose.event.KoogEvent
-import io.github.koogcompose.phase.PhaseAwareAgent
 import io.github.koogcompose.phase.StructuredPhaseExecutor
+import io.github.koogcompose.phase.allTools
 import io.github.koogcompose.phase.phaseOutput
+import io.github.koogcompose.provider.RetryingPromptExecutor
 import io.github.koogcompose.provider.buildExecutor
 import io.github.koogcompose.provider.resolveModel
-import io.github.koogcompose.tool.HandoffTool
+import io.github.koogcompose.security.AuditLogger
+import io.github.koogcompose.security.PermissionManager
 import io.github.koogcompose.tool.HandoffContext
+import io.github.koogcompose.tool.HandoffTool
 import io.github.koogcompose.tool.handoffToolName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-
-// ── Sentinel for proactive triggers ─────────────────────────────────────────
-
-/**
- * Sentinel value used internally to signal a proactive (non-user) turn.
- * Not surfaced to the LLM or persisted in history.
- */
-private const val PROACTIVE_SENTINEL = "__proactive__"
 
 /** Thrown when [resumeAt] targets a phase that no agent in the session owns. */
 public class UnknownPhaseException(phaseName: String) :
@@ -40,16 +30,18 @@ public class UnknownPhaseException(phaseName: String) :
  * Multi-agent runtime for a [KoogSession].
  *
  * Exposes the same three-layer activity state model as [PhaseSession]:
- * [activity], [activityDetail], and derived [isRunning].
+ * [activity], [activityDetail], and derived [isRunning]. Turns and persistence
+ * also work the same way.
  *
  * On handoff, activity transitions through Executing("handoff_to_x") and
  * then resets to Thinking when the specialist agent takes over, so the UI
- * always reflects which agent is active and what it is doing.
+ * always reflects which agent is active and what it is doing. The specialist
+ * stays active for the turns that follow.
  */
 public class SessionRunner<S>(
     internal val session: KoogSession<S>,
     override val sessionId: String,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
+    scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
     /**
      * Optional executor for testing. When null, built from the session's
      * provider config — the normal production path.
@@ -57,130 +49,80 @@ public class SessionRunner<S>(
     private val testExecutor: PromptExecutor? = null,
 ) : KoogSessionHandle {
 
-    // Build executor once from the session's main agent context.
-    // ✅ Correct — build the executor the same way KoogAIProvider does internally
-    private val executor: PromptExecutor =
-        testExecutor ?: buildExecutor(session.contextFor(session.mainAgent).providerConfig)
-
-    // ── Activity state ─────────────────────────────────────────────────────
-
-    private val _activity = MutableStateFlow<AgentActivity>(AgentActivity.Idle)
-    override val activity: StateFlow<AgentActivity> = _activity.asStateFlow()
-
-    private val _activityDetail = MutableStateFlow("")
-    override val activityDetail: StateFlow<String> = _activityDetail.asStateFlow()
-
-    private val _isRunning = MutableStateFlow(false)
-    override val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
-
-    // ── Other observable state ─────────────────────────────────────────────
+    /** By agent name: an agent can have its own provider. */
+    private val executors = mutableMapOf<String, PromptExecutor>()
 
     private val _activeAgentName = MutableStateFlow(session.mainAgent.name)
     public val activeAgentName: StateFlow<String> = _activeAgentName.asStateFlow()
 
-    private val _currentPhase = MutableStateFlow(
-        session.mainAgent.phaseRegistry.initialPhase?.name ?: ""
+    private var activeAgent: KoogAgentDefinition = session.mainAgent
+    private var pendingHandoffTarget: String? = null
+
+    private val core = SessionCore(
+        sessionId = sessionId,
+        scope = scope,
+        store = session.store,
+        config = session.config.toKoogConfig(),
+        initialPhase = session.mainAgent.initialPhaseName,
+        eventHandlers = session.eventHandlers,
+        stateStore = session.stateStore,
+        stateCodec = session.stateSerializer?.let { StateCodec(it, session.stateMigration) },
+        restorePhase = ::restorePhase,
+        extraVars = { mapOf(ACTIVE_AGENT_VAR to activeAgent.name) },
+        endsRunAfterTools = { pendingHandoffTarget != null },
+        onToolSucceeded = { toolName ->
+            if (toolName.startsWith(HANDOFF_PREFIX)) pendingHandoffTarget = toolName.removePrefix(HANDOFF_PREFIX)
+        },
     )
-    public val currentPhase: StateFlow<String> = _currentPhase.asStateFlow()
 
-    private val _lastResponse = MutableStateFlow<String?>(null)
-    public val lastResponse: StateFlow<String?> = _lastResponse.asStateFlow()
+    override val messages: StateFlow<List<ChatMessage>> get() = core.messages
+    override val inProgressMessage: StateFlow<ChatMessage?> get() = core.inProgressMessage
+    override val activity: StateFlow<AgentActivity> get() = core.activity
+    override val activityDetail: StateFlow<String> get() = core.activityDetail
+    override val isRunning: StateFlow<Boolean> get() = core.isRunning
+    override val error: StateFlow<Throwable?> get() = core.error
+    override val responseStream: Flow<String> get() = core.responseStream
+    override val events: SharedFlow<KoogEvent> get() = core.events
+    override val toolCallCounts: StateFlow<Map<String, Int>> get() = core.toolCallCounts
+    override val permissionManager: PermissionManager get() = core.permissionManager
 
-    private val _turnId = MutableStateFlow(0)
-    public val turnId: StateFlow<Int> = _turnId.asStateFlow()
-
-    private val _error = MutableStateFlow<Throwable?>(null)
-    override val error: StateFlow<Throwable?> = _error.asStateFlow()
-
-    private val _toolCallCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
-    override val toolCallCounts: StateFlow<Map<String, Int>> = _toolCallCounts.asStateFlow()
-
-    private val _responseStream = MutableSharedFlow<String>(extraBufferCapacity = 64)
-    override val responseStream: Flow<String> = _responseStream.asSharedFlow()
-
+    public val currentPhase: StateFlow<String> get() = core.currentPhase
+    public val lastResponse: StateFlow<String?> get() = core.lastResponse
+    public val turnId: StateFlow<Int> get() = core.turnId
     public val appState: StateFlow<S>? = session.stateStore?.stateFlow
 
-    // ── Internal runtime state ─────────────────────────────────────────────
-
-    private var activeAgent: AIAgent<String, String>? = null
-    private var activeDefinition: KoogAgentDefinition = session.mainAgent
-    private var activeHistorySessionId: String = sessionId
-    private var pendingHandoffTarget: String? = null
-    private var reasoningBuffer = StringBuilder()
+    /** Records every approval, denial and guardrail violation of this session. */
+    public val auditLogger: AuditLogger get() = core.auditLogger
 
     init {
-        scope.launch {
-            _activity.collect { _isRunning.value = it.isRunning }
-        }
+        core.startRestoring()
     }
 
     // ── KoogSessionHandle ──────────────────────────────────────────────────
 
     override fun send(userMessage: String) {
-        scope.launch {
-            // Clear sticky states before starting a new turn.
-            if (_activity.value.isSticky) {
-                _activity.value = AgentActivity.Idle
-                _activityDetail.value = ""
-            }
-
-            _activity.value = AgentActivity.Thinking
-            _activityDetail.value = ""
-            _error.value = null
-            _turnId.value += 1
-
-            val retryPolicy = session.config.retryPolicy
-            var lastError: Throwable? = null
-            var delayMs = retryPolicy.initialDelayMs
-
-            repeat(retryPolicy.maxAttempts) { attempt ->
-                if (lastError != null) {
-                    _activity.value = AgentActivity.Thinking
-                    _activityDetail.value = ""
-                    delay(delayMs)
-                    delayMs *= 2
-                }
-                try {
-                    ensureAgentCreated(activeDefinition)
-                    runTurn(userMessage)
-                    lastError = null
-                    return@repeat
-                } catch (e: Throwable) {
-                    lastError = e
-                    if (attempt < retryPolicy.maxAttempts - 1) {
-                        activeAgent = null
-                    }
-                }
-            }
-
-            if (lastError != null) {
-                _error.value = lastError
-                _activity.value = AgentActivity.Failed(lastError)
-                _activityDetail.value = lastError.message ?: "Unknown error"
-            }
-        }
+        core.startTurn(userMessage, run = ::runTurn)
     }
+
+    override var onFinish: ((finishReason: FinishReason, message: ChatMessage?) -> Unit)? by core::onFinish
+
+    override fun regenerate() {
+        core.regenerate(::runTurn)
+    }
+
+    override fun cancel() {
+        core.cancel()
+    }
+
+    override suspend fun awaitTurns(): Unit = core.awaitTurns()
 
     override fun reset() {
-        scope.launch {
-            session.store.delete(sessionId)
-            activeAgent = null
-            activeDefinition = session.mainAgent
-            activeHistorySessionId = sessionId
-            pendingHandoffTarget = null
-            reasoningBuffer.clear()
-            _activeAgentName.value = session.mainAgent.name
-            _currentPhase.value = session.mainAgent.phaseRegistry.initialPhase?.name ?: ""
-            _lastResponse.value = null
-            _error.value = null
-            _turnId.value = 0
-            _toolCallCounts.value = emptyMap()
-            _activity.value = AgentActivity.Idle
-            _activityDetail.value = ""
+        core.reset(alsoDelete = session.agentRegistry.values.map(::separateHistoryId)) {
+            activate(session.mainAgent)
         }
     }
 
-    // ── Proactive resume ───────────────────────────────────────────────────
+    override fun supportsResumeAt(): Boolean = true
 
     /**
      * Resume the agent at a named [phaseName] from any external trigger —
@@ -191,109 +133,97 @@ public class SessionRunner<S>(
      * specialist) that owns the given phase.
      *
      * @param phaseName The phase to resume at.
-     * @param sessionId Override the conversation ID (defaults to [this.sessionId]).
-     * @param userMessage Optional user message to feed into the turn. When
-     *   null, a sentinel is used so nothing is written to history.
+     * @param sessionId The conversation to continue in, from this turn on. Blank means the main one.
+     * @param userMessage Optional user message to feed into the turn. When null, the model is told that
+     *   the app resumed the conversation, and nothing is added to the history for the user.
      */
-    override fun supportsResumeAt(): Boolean = true
-
     override fun resumeAt(phaseName: String, sessionId: String, userMessage: String?) {
-        val effectiveSessionId = sessionId.ifBlank { this.sessionId }
-        scope.launch {
-            try {
-                val definition = resolveAgentForPhase(phaseName)
-                    ?: throw UnknownPhaseException(phaseName)
-
-                _activity.value = AgentActivity.Thinking
-                _activityDetail.value = ""
-                _error.value = null
-                _turnId.value += 1
-
-                activeHistorySessionId = effectiveSessionId
-                swapAgent(definition = definition, historySessionId = effectiveSessionId)
-
-                // Force the phase registry to the target phase before running.
-                val phase = definition.phaseRegistry.resolve(phaseName)
-                if (phase != null) {
-                    _currentPhase.value = phaseName
-                }
-
-                val input = userMessage ?: PROACTIVE_SENTINEL
-                runTurn(input)
-            } catch (e: Throwable) {
-                _error.value = e
-                _activity.value = AgentActivity.Failed(e)
-            }
-        }
+        core.startTurn(
+            message = userMessage,
+            prepare = {
+                activate(resolveAgentForPhase(phaseName) ?: throw UnknownPhaseException(phaseName))
+                core.historyId = sessionId.ifBlank { this.sessionId }
+                core.moveTo(phaseName)
+            },
+            run = ::runTurn,
+        )
     }
 
     // ── Turn execution ─────────────────────────────────────────────────────
 
-    private suspend fun runTurn(userMessage: String) {
-        // Strip the proactive sentinel so nothing is written to history
-        // when resuming from an external trigger without a user message.
-        var input = if (userMessage == PROACTIVE_SENTINEL) "" else userMessage
-        val effectiveInput = input  // preserved across handoffs
-        var hopsRemaining = session.config.maxAgentIterations
-
-        while (hopsRemaining-- > 0) {
-            val agent = requireNotNull(activeAgent) { "Agent not initialised." }
-
+    private suspend fun runTurn(input: String): String {
+        val maxAgents = minOf(session.config.maxAgentIterations, MAX_AGENTS_PER_TURN)
+        var agentInput = input
+        repeat(maxAgents) {
             pendingHandoffTarget = null
-
-            val response = agent.run(input, activeHistorySessionId)
-            _lastResponse.value = response
-
-            val handoffName = pendingHandoffTarget ?: run {
-                // No handoff — turn completed cleanly.
-                _activity.value = AgentActivity.Completed(response)
-                _activityDetail.value = response
-                return
-            }
-            pendingHandoffTarget = null
-
-            val targetDefinition = session.findAgent(handoffName)
-                ?: error("koog-compose: Handoff target '$handoffName' not registered.")
-
-            val handoffTool = findHandoffTool(activeDefinition, handoffName)
-            handoffTool?.onHandoff?.invoke(HandoffContext(session.stateStore))
-
-            val continueHistory = handoffTool?.continueHistory ?: true
-            val historyId = if (continueHistory) sessionId
-            else "$sessionId:${targetDefinition.name}"
-
-            if (!continueHistory) {
-                SessionStoreChatHistoryProvider(session.store, historyId).clearHistory()
-            }
-
-            activeHistorySessionId = historyId
-            swapAgent(definition = targetDefinition, historySessionId = historyId)
-
-            // After swap, reset to Thinking for the specialist's turn.
-            _activity.value = AgentActivity.Thinking
-            _activityDetail.value = ""
-            reasoningBuffer.clear()
-
-            input = effectiveInput
+            val response = core.runAgent(
+                context = session.contextFor(activeAgent),
+                executor = executorFor(activeAgent),
+                strategyName = "session-${activeAgent.name}",
+                input = agentInput,
+            )
+            val historyId = core.historyId
+            handOffTo(pendingHandoffTarget ?: return response)
+            // An agent that continues the same history finds the user's message in there.
+            agentInput = if (core.historyId == historyId) "" else input
         }
-
-        error(
-            "koog-compose: Handoff chain exceeded maxAgentIterations " +
-                    "(${session.config.maxAgentIterations}). Possible routing loop."
-        )
+        error("koog-compose: Handoff chain exceeded $maxAgents agents. Possible routing loop.")
     }
 
-    // ── Activity event bridge ──────────────────────────────────────────────
+    private suspend fun handOffTo(agentName: String) {
+        val target = session.findAgent(agentName)
+            ?: error("koog-compose: Handoff target '$agentName' not registered.")
 
-    private fun onToolExecuted(toolName: String) {
-        if (toolName.startsWith("handoff_to_")) {
-            pendingHandoffTarget = toolName.removePrefix("handoff_to_")
+        val handoffTool = findHandoffTool(activeAgent, agentName)
+        handoffTool?.onHandoff?.invoke(HandoffContext(session.stateStore))
+
+        if (handoffTool?.continueHistory != false) {
+            if (core.historyId == separateHistoryId(activeAgent)) core.historyId = sessionId
+        } else {
+            core.historyId = separateHistoryId(target)
+            SessionStoreChatHistoryProvider(session.store, core.historyId).clearHistory()
         }
-        // Increment tool call count for analytics and loop detection.
-        _toolCallCounts.value = _toolCallCounts.value.toMutableMap().apply {
-            this[toolName] = (this[toolName] ?: 0) + 1
-        }
+
+        activate(target)
+        core.moveTo(target.initialPhaseName)
+        core.show(AgentActivity.Thinking)
     }
+
+    private fun activate(agent: KoogAgentDefinition) {
+        activeAgent = agent
+        _activeAgentName.value = agent.name
+    }
+
+    private fun restorePhase(vars: Map<String, String>, phaseName: String): String? {
+        val agent = vars[ACTIVE_AGENT_VAR]?.let(session::findAgent) ?: session.mainAgent
+        activate(agent)
+        return agent.phaseRegistry.resolve(phaseName)?.name ?: agent.initialPhaseName
+    }
+
+    private fun executorFor(agent: KoogAgentDefinition): PromptExecutor =
+        executors.getOrPut(agent.name) {
+            RetryingPromptExecutor(
+                delegate = testExecutor ?: session.contextFor(agent).createExecutor(),
+                policy = session.config.retryPolicy,
+            )
+        }
+
+    /** Where [agent] keeps its messages when it was handed off to without the conversation so far. */
+    private fun separateHistoryId(agent: KoogAgentDefinition): String = "$sessionId:${agent.name}"
+
+    private fun findHandoffTool(agent: KoogAgentDefinition, targetAgentName: String): HandoffTool? {
+        val toolName = handoffToolName(targetAgentName)
+        return (agent.toolRegistry.all + agent.phaseRegistry.all.flatMap { it.allTools() })
+            .filterIsInstance<HandoffTool>()
+            .firstOrNull { it.name == toolName }
+    }
+
+    /**
+     * Finds the first agent (main or registered specialist) that owns [phaseName].
+     */
+    private fun resolveAgentForPhase(phaseName: String): KoogAgentDefinition? =
+        (listOf(session.mainAgent) + session.agentRegistry.values)
+            .firstOrNull { it.phaseRegistry.resolve(phaseName) != null }
 
     /**
      * One-shot structured extraction outside of any phase.
@@ -333,119 +263,12 @@ public class SessionRunner<S>(
             .executeStructured(extractPrompt)
     }
 
-    private suspend fun handleActivityEvent(event: KoogEvent) {
-        when (event) {
-            is KoogEvent.ReasoningStarted -> {
-                reasoningBuffer.clear()
-                _activity.value = AgentActivity.Reasoning
-                _activityDetail.value = ""
-            }
-            is KoogEvent.ReasoningDelta -> {
-                reasoningBuffer.append(event.token)
-                _activityDetail.value = reasoningBuffer.toString()
-            }
-            is KoogEvent.ReasoningCompleted -> {
-                _activity.value = AgentActivity.Thinking
-                _activityDetail.value = ""
-                reasoningBuffer.clear()
-            }
-            is KoogEvent.ProviderChunkReceived -> {
-                when (event.chunk) {
-                    is AIResponseChunk.TextDelta -> {
-                        if (_activity.value is AgentActivity.Reasoning) {
-                            _activity.value = AgentActivity.Thinking
-                        }
-                        _activityDetail.value = (_activityDetail.value) + event.chunk.text
-                    }
-                    is AIResponseChunk.ReasoningDelta -> {
-                        if (_activity.value !is AgentActivity.Reasoning) {
-                            reasoningBuffer.clear()
-                            _activity.value = AgentActivity.Reasoning
-                        }
-                        reasoningBuffer.append(event.chunk.text)
-                        _activityDetail.value = reasoningBuffer.toString()
-                    }
-                    else -> Unit
-                }
-            }
-            is KoogEvent.ToolCallRequested -> {
-                _activity.value = AgentActivity.Executing(event.toolName)
-                _activityDetail.value = event.toolName
-            }
-            is KoogEvent.ToolConfirmationRequested -> {
-                _activity.value = AgentActivity.WaitingForInput
-                _activityDetail.value = event.confirmationMessage
-            }
-            is KoogEvent.ToolExecutionCompleted -> {
-                onToolExecuted(event.toolName)
-                if (_activity.value is AgentActivity.Executing
-                    || _activity.value is AgentActivity.WaitingForInput) {
-                    _activity.value = AgentActivity.Thinking
-                    _activityDetail.value = ""
-                }
-            }
-            is KoogEvent.PhaseTransitioned -> {
-                _currentPhase.value = event.toPhaseName
-            }
-            else -> Unit
-        }
+    private companion object {
+        const val ACTIVE_AGENT_VAR = "koog-compose.active_agent"
+        const val MAX_AGENTS_PER_TURN = 15
+        val HANDOFF_PREFIX = handoffToolName("")
     }
-
-    // ── Agent creation and swap ────────────────────────────────────────────
-
-    private fun ensureAgentCreated(definition: KoogAgentDefinition) {
-        if (activeAgent != null) return
-        activeAgent = buildAgent(definition, activeHistorySessionId)
-    }
-
-    private fun swapAgent(definition: KoogAgentDefinition, historySessionId: String) {
-        activeDefinition = definition
-        _activeAgentName.value = definition.name
-        _currentPhase.value = definition.phaseRegistry.initialPhase?.name ?: ""
-        activeAgent = buildAgent(definition, historySessionId)
-    }
-
-    private fun buildAgent(
-        definition: KoogAgentDefinition,
-        historySessionId: String,
-    ): AIAgent<String, String> {
-        val context = session.contextFor(definition)
-
-        val agentEventHandlers = EventHandlers {
-            onEvent { event ->
-                handleActivityEvent(event)
-                session.eventHandlers.dispatch(event)
-            }
-        }
-
-        return PhaseAwareAgent.create(
-            context        = context,
-            promptExecutor = executor,
-            sessionId      = historySessionId,
-            store          = session.store,
-            strategyName   = "session-${definition.name}",
-            tokenSink      = _responseStream,
-            eventHandlers  = agentEventHandlers,
-            currentTurnId  = { _turnId.value.toString() },
-            coroutineScope = scope,
-        )
-    }
-
-    private fun findHandoffTool(
-        definition: KoogAgentDefinition,
-        targetAgentName: String,
-    ): HandoffTool? {
-        val toolName = handoffToolName(targetAgentName)
-        return definition.phaseRegistry.all
-            .flatMap { it.toolRegistry.all }
-            .filterIsInstance<HandoffTool>()
-            .firstOrNull { it.name == toolName }
-    }
-
-    /**
-     * Finds the first agent (main or registered specialist) that owns [phaseName].
-     */
-    private fun resolveAgentForPhase(phaseName: String): KoogAgentDefinition? =
-        (listOf(session.mainAgent) + session.agentRegistry.values)
-            .firstOrNull { it.phaseRegistry.resolve(phaseName) != null }
 }
+
+private val KoogAgentDefinition.initialPhaseName: String
+    get() = phaseRegistry.initialPhase?.name ?: ""

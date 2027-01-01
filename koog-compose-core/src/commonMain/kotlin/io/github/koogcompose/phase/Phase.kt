@@ -26,12 +26,13 @@ import kotlinx.serialization.json.JsonObject
  * ```
  *
  * @param name Unique phase identifier. Used for transitions and logging.
- * @param instructions Raw instruction string (may contain [ToolName] refs).
+ * @param instructions Raw instruction string (may contain [ToolName] refs), as it was when the phase was built.
  * @param resolvedInstructions Instructions with [ToolName] refs expanded to full schemas.
  *        Populated by [PhaseRegistry] after all tools are registered globally.
  * @param toolRegistry Tools scoped to this phase (the LLM can only call these).
  * @param transitions Possible exits from this phase, exposed as tool calls.
  * @param isInitial Whether this is the first phase the agent enters.
+ * @param liveInstructions Reads the instructions again, because they can depend on app state.
  */
 public data class Phase(
     val name: String,
@@ -46,7 +47,7 @@ public data class Phase(
     /**
      * When non-empty, this phase is a container of sequential sub-steps.
      * [PhaseStrategyBuilder] chains them as nested subgraphs in order.
-     * The parent phase's [transitions] only fire after ALL subphases complete.
+     * The parent phase's [transitions] are only offered in the last subphase.
      *
      * Subphase names are namespaced as `parentName__subphaseName`
      * (double underscore) to avoid collisions in the flat phaseSubgraphs map.
@@ -61,7 +62,12 @@ public data class Phase(
      * Branch names are namespaced as `parentName__parallel__branchName`.
      */
     val parallelGroups: List<List<Phase>> = emptyList(),
+
+    internal val liveInstructions: (() -> String)? = null,
 ) {
+    /** The resolved instructions as they are now. */
+    internal fun currentInstructions(): String = liveInstructions?.invoke() ?: resolvedInstructions
+
     /** True when this phase delegates execution to sequential subphases. */
     val hasSubphases: Boolean get() = subphases.isNotEmpty()
     /** True when this phase has parallel branches. */
@@ -114,45 +120,40 @@ public class PhaseRegistry private constructor(
 
     /**
      * Returns a new [PhaseRegistry] with all [ToolName] references in phase
-     * instructions resolved against [globalRegistry].
+     * instructions resolved against [globalRegistry] and the phase's own tools.
      *
      * Called once by [PhaseAwareAgent] at build time — not on every turn.
      */
     public fun resolveToolRefs(globalRegistry: ToolRegistry): PhaseRegistry {
-        val resolved = phases.mapValues { (phaseName, phase) ->
-            phase.copy(
-                resolvedInstructions = ToolRefResolver.resolve(
-                    phase.instructions,
-                    globalRegistry,
-                    phaseName = phaseName,
-                    strict = true
-                ),
-                subphases = phase.subphases.map { sub ->
-                    sub.copy(
-                        resolvedInstructions = ToolRefResolver.resolve(
-                            sub.instructions,
-                            globalRegistry,
-                            phaseName = "$phaseName > ${sub.name}",
-                            strict = true
-                        )
-                    )
-                },
-                parallelGroups = phase.parallelGroups.map { group ->
-                    group.map { branch ->
-                        branch.copy(
-                            resolvedInstructions = ToolRefResolver.resolve(
-                                branch.instructions,
-                                globalRegistry,
-                                phaseName = "$phaseName > parallel > ${branch.name}",
-                                strict = true
-                            )
-                        )
-                    }
-                }
-            )
-        }
-        return PhaseRegistry(resolved)
+        fun Phase.resolved(location: String, tools: ToolRegistry) = copy(
+            resolvedInstructions = ToolRefResolver.resolve(
+                instructions,
+                tools,
+                phaseName = location,
+                strict = true,
+            ),
+            liveInstructions = liveInstructions?.let { read -> { ToolRefResolver.resolveKnown(read(), tools) } },
+        )
+
+        return PhaseRegistry(
+            phases.mapValues { (phaseName, phase) ->
+                val shared = globalRegistry + phase.toolRegistry.all
+                phase.resolved(phaseName, globalRegistry + phase.allTools()).copy(
+                    subphases = phase.subphases.map { sub ->
+                        sub.resolved("$phaseName > ${sub.name}", shared + sub.toolRegistry.all)
+                    },
+                    parallelGroups = phase.parallelGroups.map { group ->
+                        group.map { branch ->
+                            branch.resolved("$phaseName > parallel > ${branch.name}", shared + branch.toolRegistry.all)
+                        }
+                    },
+                )
+            }
+        )
     }
+
+    private operator fun ToolRegistry.plus(tools: List<SecureTool>): ToolRegistry =
+        tools.fold(this) { registry, tool -> registry.plus(tool) }
 
     public class Builder {
         private val phases = mutableMapOf<String, Phase>()
@@ -210,14 +211,24 @@ public class PhaseBuilder internal constructor(
     private val isInitial: Boolean = false,
     internal val context: PhaseBuilderContext = PhaseBuilderContext.TopLevel,
 ) {
-    private var instructions: String = ""
+    private var instructions: () -> String = { "" }
     private val toolRegistryBuilder = ToolRegistry.Builder()
     private val transitions = mutableListOf<PhaseTransition>()
     public var outputStructure: PhaseOutput<*>? = null
     private val subphaseBuilders = mutableListOf<PhaseBuilder>()
     private val parallelGroups = mutableListOf<List<PhaseBuilder>>()
 
-    public fun instructions(block: () -> String) { instructions = block() }
+    /**
+     * What the agent should do in this phase.
+     *
+     * [block] runs again every time the agent enters the phase, and at the start of every turn, so it
+     * can include the current app state:
+     *
+     * ```kotlin
+     * instructions { "Plan a trip to ${'$'}{stateStore.current.destination}." }
+     * ```
+     */
+    public fun instructions(block: () -> String) { instructions = block }
     public fun tools(block: ToolRegistry.Builder.() -> Unit) { toolRegistryBuilder.apply(block) }
     public fun tool(tool: SecureTool) { toolRegistryBuilder.register(tool) }
     public fun onCondition(on: String, targetPhase: String) {
@@ -396,8 +407,8 @@ public class PhaseBuilder internal constructor(
 
     public fun build(): Phase = Phase(
         name                 = name,
-        instructions         = instructions,
-        resolvedInstructions = instructions,
+        instructions         = instructions(),
+        liveInstructions     = instructions,
         toolRegistry         = toolRegistryBuilder.build(),
         transitions          = transitions.toList(),
         isInitial            = isInitial,

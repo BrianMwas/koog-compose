@@ -8,6 +8,7 @@ import io.github.koogcompose.session.AIResponseChunk
 import io.github.koogcompose.session.Attachment
 import io.github.koogcompose.session.ChatMessage
 import io.github.koogcompose.session.KoogComposeContext
+import io.github.koogcompose.session.MessagePart
 import io.github.koogcompose.session.MessageRole
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
@@ -143,6 +144,13 @@ private object OnDeviceProviderRuntimeSupport {
     }
 }
 
+/** The message for a model that only takes text: what was said, or what a tool was given or returned. */
+internal fun ChatMessage.toPlainText(): String = when (val part = parts.firstOrNull()) {
+    is MessagePart.ToolCall -> part.args.toString()
+    is MessagePart.ToolResult -> part.result
+    else -> textContent
+}
+
 private fun buildOnDevicePrompt(
     systemPrompt: String,
     history: List<ChatMessage>,
@@ -158,7 +166,7 @@ private fun buildOnDevicePrompt(
                 "Tool[$toolName/$toolKind]"
             }
         }
-        "$role: ${message.content}"
+        "$role: ${message.toPlainText()}"
     }
     return OnDevicePrompt(
         system = systemPrompt,

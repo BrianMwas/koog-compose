@@ -82,9 +82,9 @@ fun buildDemoContext(apiKey: String): KoogDefinition<AppState> {
                     Greet the user and ask their name.
                     Once they tell you their name, use ${greetTool.ref} to record it.
                     After greeting, transition to the chat phase.
-                    Use the transition tool "go to chat" when ready.
                     """.trimIndent()
                 }
+                onCondition("the user has told you their name", "chat")
             }
             phase("chat") {
                 instructions {

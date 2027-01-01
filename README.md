@@ -11,7 +11,7 @@
 <!-- TODO: Record a 15s demo of the sample app (streaming tokens + confirmation sheet) and drop it here. This is the single highest-converting element of the README. -->
 <!-- ![koog-compose demo](docs/assets/demo.gif) -->
 
-koog-compose lets you write a single `koogCompose { }` block that manages your LLM conversation, runs device tools (GPS, alarms, screen blocking), handles multi-step phase flows, and streams tokens straight into your Jetpack Compose / Compose Multiplatform UI.
+koog-compose lets you write a single `koogCompose { }` block that manages your LLM conversation, runs device tools (GPS, reminders, background jobs), handles multi-step phase flows, and streams tokens straight into your Jetpack Compose / Compose Multiplatform UI.
 
 Built on [JetBrains Koog](https://github.com/JetBrains/koog), the official Kotlin framework for AI agents.
 
@@ -25,7 +25,7 @@ The user says *"I'm going for a run."* The agent starts a background GPS tracker
 
 No buttons. No forms. No app-switching. **The conversation is the UI.**
 
-This works because koog-compose bridges two things that usually live in separate worlds: the LLM conversation loop and the device's native APIs. `KoogStateStore<S>` is shared state that flows from a tool result straight into your Compose UI via `StateFlow`. Device tools (location, alarms, screen time, camera) are first-class citizens of the agent graph — not afterthoughts bolted onto a chat widget.
+This works because koog-compose bridges two things that usually live in separate worlds: the LLM conversation loop and the device's native APIs. `KoogStateStore<S>` is shared state that flows from a tool result straight into your Compose UI via `StateFlow`. Device tools (location, reminders, background jobs, camera) are first-class citizens of the agent graph — not afterthoughts bolted onto a chat widget.
 
 |  | Raw Koog | Chat SDK widgets | **koog-compose** |
 |---|---|---|---|
@@ -54,6 +54,7 @@ This works because koog-compose bridges two things that usually live in separate
 ## Table of contents
 
 - [Run the samples first](#run-the-samples-first)
+- [Using Device Module](#using-device-module--location-alarms-background-tasks)
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
   - [Phases](#phases)
@@ -84,9 +85,23 @@ Two apps in this repo exercise the library. If you're cloning this to see what i
 | **`sample-app`** | 6 samples (Getting Started, Home Tutor, Trip Planner, Multi-Agent, Robust Teaching, and — Android only — Run Coach) behind a provider-setup screen where you paste an OpenAI key, point at a local Ollama, or pick on-device Gemma 4 (Android). | **Start here.** This is what to run first. |
 | **`composeApp`** | A ~100-line "hello world" — the smallest `koogCompose { }` block that runs. Also OpenAI, paste your key when it starts. | Once you understand the shape and want to see the minimal version stripped down. |
 
-Run `sample-app` on Android, iOS, or desktop; on first launch it shows a provider screen — pick **OpenAI** and paste a key to try it immediately, no local setup required. Switch to **Ollama** later once you have it running locally (`ollama serve`), or **On-device Gemma 4** on Android once you've pushed a `.litertlm` file to the device (see [On-device models & privacy](#on-device-models--privacy)). The provider choice is remembered for the rest of that run and applies to whichever sample you open next — no per-sample setup.
+Run `sample-app` on Android or iOS (`composeApp` also runs on desktop); on first launch it shows a provider screen — pick **OpenAI** and paste a key to try it immediately, no local setup required. Switch to **Ollama** later once you have it running locally (`ollama serve`), or **On-device Gemma 4** on Android once you've pushed a `.litertlm` file to the device (see [On-device models & privacy](#on-device-models--privacy)). The provider choice is remembered for the rest of that run and applies to whichever sample you open next — no per-sample setup.
 
-**🏃 Run Coach (Android only)** is the sample that backs this README's opening pitch: the agent reads the device's GPS location (`GetCurrentLocationTool`, a confirmation-gated SENSITIVE tool) and schedules a background check-in via WorkManager (`StartCheckInTimerTool`) that keeps running even if you close the app. Grant location permission when prompted, say you're ready to run, confirm the GPS read, then ask the coach to schedule a check-in — close the app, wait ~30s, reopen it, and the "Background check-in" status in the top bar will already show `completed`, dispatched through `KoogEventBus` while the app wasn't running. Every other sample is a chat-plus-state app; this is the one that actually exercises `koog-compose-device`.
+**🏃 Run Coach (Android only)** is the sample that backs this README's opening pitch: the agent works while you're not looking at it. It records your route in the background, checks in every few minutes, asks for approval and takes your replies from the notification shade, and reminds you to recover the next morning. The conversation and the run are saved. See [Using Device Module](#using-device-module--location-alarms-background-tasks).
+
+### Which sample shows what
+
+| Feature | Sample (in `sample-app`) | Platforms |
+|---|---|---|
+| `koogCompose { }`, phases, tools, shared state | Getting Started (`QuickStartApp.kt`) | Android, iOS |
+| Confirmation before a sensitive tool, live state UI | Trip Planner (`TripPlannerApp.kt`) | Android, iOS |
+| Multi-agent handoff | Multi-Agent (`MultiAgentSample.kt`) | Android, iOS |
+| Circuit breakers, retries, stuck detection, events | Robust Teaching (`RobustTeachingApp.kt`) | Android, iOS |
+| Camera capture, Room persistence, session list | Home Tutor (`androidMain/HomeTeachingApp.kt`) | Android |
+| GPS tracking, background jobs, reminders, notifications, tool caching, tests | Run Coach (`RunCoachApp.kt`, `RunCoachTest.kt`) | Android |
+| The smallest app, on desktop | `composeApp` | Android, iOS, desktop |
+
+There is no sample yet for subphases, parallel branches, typed output or voice-to-text.
 
 > **Gemma without any local setup:** if you have Ollama running, `ollama pull gemma3:4b` and pick Ollama with model `gemma3:4b` in the setup screen — no LiteRT-LM or `.litertlm` file needed. On-device Gemma 4 via LiteRT-LM (fully offline, Android only) is the deeper integration described below.
 
@@ -148,18 +163,21 @@ val runCoach = koogCompose<RunState> {
         }
     }
 
-    initialState { RunState(userName = "brian") }
+    // The serializer lets the session save this state, so it survives a restart
+    initialState(RunState.serializer()) { RunState(userName = "brian") }
 
     phases {
         phase("ready", initial = true) {
             instructions { "Ask the user if they're ready for their run." }
             tool(StartRunTimerTool(stateStore))
+            onCondition("the user has started running", "running")
         }
 
         phase("running") {
             instructions { "The run is active. Check in if they go quiet for 15 minutes." }
             tool(BackgroundTimerTool())         // WorkManager — survives the app closing
             tool(LocationTrackerTool(stateStore))
+            onCondition("the user is back from their run", "finished")
         }
 
         phase("finished") {
@@ -186,14 +204,19 @@ fun RunScreen(definition: KoogDefinition<RunState> = koogCompose { ... }) {
     val session = rememberPhaseSession(definition) {
         sessionId = "run_brian"
     }
-    val runState by session.appState.collectAsState()
+    val runState by requireNotNull(session.appState).collectAsState()
 
     if (runState.isRunning) {
         Text("Running — ${runState.distanceKm} km")
     }
 
-    Scaffold(bottomBar = { ChatInputBar(rememberChatState(session)) }) { padding ->
-        ChatMessageList(rememberChatState(session), modifier = Modifier.padding(padding))
+    val chatState = rememberChatState(session, session.context)
+
+    // Asks the user before a SENSITIVE or CRITICAL tool runs. Without it, those tools wait forever.
+    ConfirmationObserver(chatState, rememberDialogConfirmationHandler())
+
+    Scaffold(bottomBar = { ChatInputBar(chatState) }) { padding ->
+        ChatMessageList(chatState, modifier = Modifier.padding(padding))
     }
 }
 ```
@@ -208,7 +231,7 @@ class RunViewModel(context: KoogComposeContext<RunState>, executor: PromptExecut
     }
 
     val responseStream = session.responseStream  // Flow<String> — tokens as they arrive
-    val runState       = session.appState        // StateFlow<RunState>
+    val runState       = session.appState        // StateFlow<RunState>?, null without an initialState
 }
 ```
 
@@ -220,10 +243,18 @@ That's it — a phase-driven AI agent with device tools, streaming into Compose.
 
 ### Phases
 
-A phase is a named stage in your conversation flow. Each one has its own system instructions and tool access. The LLM transitions between phases automatically — no manual routing code.
+A phase is a named stage in your conversation flow. Each one has its own system instructions and tool access. Declare where a phase can lead with `onCondition(on, targetPhase)`, and the LLM decides when to go there — no manual routing code. A phase without `onCondition` has no way out.
 
 ```
 ready ──► running ──► finished ──► END
+```
+
+`instructions { }` is read again at the start of every turn and whenever the agent enters the phase, so it can include the current app state:
+
+```kotlin
+phase("finished") {
+    instructions { "Congratulate the user on running ${stateStore.current.distanceKm} km." }
+}
 ```
 
 For more complex flows, phases can contain ordered **subphases** (sequential steps invisible to the router) and **parallel branches** (concurrent tool execution).
@@ -268,6 +299,17 @@ Tool executes
   → stateStore.update { it.copy(distanceKm = 3.2) }
       → StateFlow<RunState> emits
           → Compose UI recomposes automatically
+```
+
+Inside `koogCompose { }`, `stateStore` is the store that `initialState` created, so call `initialState` before `phases`. If something outside the agent needs the same state, create the store yourself and pass it in:
+
+```kotlin
+val stateStore = KoogStateStore(RunState(userName = "brian"))
+
+val runCoach = koogCompose<RunState> {
+    initialState(stateStore)   // not initialState { stateStore.current }, which makes a copy
+    // ...
+}
 ```
 
 ### Writing a tool
@@ -317,6 +359,24 @@ val displayText by remember {
 }.collectAsState(initial = "")
 ```
 
+`events` reports everything else that happens in a session, in order: turns, tool calls, approvals, phase changes and failures.
+
+```kotlin
+viewModel.session.events.collect { event ->
+    if (event is KoogEvent.ToolExecutionCompleted) log("${event.toolName} finished")
+}
+```
+
+### Stopping a turn
+
+`session.cancel()` stops the current turn, including a tool that is running or waiting for approval, and drops the messages queued behind it. The agent still remembers what was said and done until then.
+
+A turn also ends with an error once it has taken `maxAgentIterations` steps (50 by default). Entering a phase, calling the model and running its tools each count, so one tool call takes about four steps. Raise the limit for agents that work through long jobs:
+
+```kotlin
+config { maxAgentIterations = 200 }
+```
+
 ### Generative UI layout
 
 The layout engine lets the agent drive *what UI is shown* through a small, declarative vocabulary instead of free-form code generation. The agent emits `AgentLayoutDirective`s — `ShowComponent`, `HideComponent`, `ReorderComponents`, `SwapComponent`, `LockComponent` — into named, host-declared **slots**. Each directive runs through a validation pipeline (`SchemaValidation → PolicyCheck → SlotConstraintCheck → Reduce`) before it touches the live `LayoutState` your Compose UI renders.
@@ -340,6 +400,76 @@ processor.outcomes.collect { outcome ->
     }
 }
 ```
+
+---
+
+## Using Device Module — Location, Alarms, Background Tasks
+
+`koog-compose-device` is Android only (Android 15, API 35, or newer).
+
+| Class | What it does |
+|---|---|
+| `GetCurrentLocationTool` | A tool that reads the current position. SENSITIVE. Pass `cacheTtl` to reuse a recent one. |
+| `LocationTracker` | Records a route, also in the background, and returns it when stopped. |
+| `ReminderScheduler` | Shows a notification at a given time. Survives a reboot. |
+| `KoogCoroutineWorker`, `BackgroundSecureTool` | Background jobs on WorkManager. |
+| `SessionNotifications` | Approve a tool, read the reply and answer it from the notification shade. |
+
+Declare what you use in your manifest:
+
+```xml
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+<application>
+    <service
+        android:name="io.github.koogcompose.device.location.LocationTrackingService"
+        android:exported="false"
+        android:foregroundServiceType="location" />
+    <receiver
+        android:name="io.github.koogcompose.device.reminder.ReminderReceiver"
+        android:exported="false">
+        <intent-filter>
+            <action android:name="android.intent.action.BOOT_COMPLETED" />
+        </intent-filter>
+    </receiver>
+    <receiver
+        android:name="io.github.koogcompose.device.notification.SessionActionReceiver"
+        android:exported="false" />
+</application>
+```
+
+Ask for the location and notification permissions at runtime. Then use these from your tools:
+
+```kotlin
+val tracker = LocationTracker(context)
+// Null on success, otherwise a message such as "Location is turned off on this device…"
+tracker.start(intervalMs = 5_000)?.let { return ToolResult.Failure(it) }
+val route = tracker.stop()
+val meters = route.distanceMeters()
+
+ReminderScheduler(context).schedule(
+    id = "recovery",
+    atMillis = nextMorning(System.currentTimeMillis(), hour = 8),
+    title = "Recovery time",
+    text = "Stretch and drink water.",
+)
+
+SessionNotifications(context, title = "Run Coach", isAppVisible = { appIsVisible })
+    .watch(session, applicationScope)
+```
+
+Keep in mind:
+
+- Tracking can only be started while the app is visible.
+- Reminders may arrive a few minutes late, which saves battery and needs no permission for exact alarms.
+- WorkManager runs periodic jobs at most every 15 minutes. For shorter intervals, have a one-time job schedule the next one, as `RunCheckInWorker` does.
+- Notifications with actions only work while the app's process lives. Critical tools can only be approved in the app.
+- Keep the session outside of your UI (see `RunCoach` in the sample), so that it goes on in the background.
 
 ---
 
@@ -507,35 +637,44 @@ Drop in Room-backed persistence by passing a custom `store`:
 val session = phaseSession(context, executor) {
     sessionId = "run_brian"
     scope = viewModelScope
-    store = RoomSessionStore(db.sessionDao())  // ← Room backend
+    store = KoogRoomSession.create<RunState>(getDatabaseBuilder(androidContext))  // ← Room backend
 }
 ```
+
+A new session with the same `sessionId` continues where the last one stopped, with its messages and its phase. The app state is saved too if you gave `initialState` a serializer:
+
+```kotlin
+initialState(RunState.serializer()) { RunState(userName = "brian") }
+```
+
+The history is saved before every request to the model, so if the app is killed halfway through a turn, the agent still knows which tools it already ran.
 
 Or implement `SessionStore` directly to use any backend (Redis, SQLite, custom).
 
 ### State migration
 
-When your app state evolves, increment the schema version and define upgrade paths. Migrations are **chained** — if a user skips versions, all intermediate steps run automatically:
+When your app state evolves, increment the schema version and define how to upgrade. `migrate` is called once, with the version that the state was saved with, and must return the current version. Apply the steps one after another, so that users who skip a version get all of them:
 
 ```kotlin
 val migration = object : StateMigration<AppState> {
     override val schemaVersion = 3
     override suspend fun migrate(json: JsonObject, fromVersion: Int): JsonObject {
-        return when (fromVersion) {
-            // v1 → v2: add themeMode field
-            1    -> json + ("themeMode" to JsonPrimitive("System"))
-            // v2 → v3: rename "userName" → "userDisplayName"
-            2    -> (json.toMutableMap() as MutableMap<String, JsonElement>).apply {
-                val userName = remove("userName")
-                if (userName != null) put("userDisplayName", userName)
-            }.let { JsonObject(it) }
-            else -> json
-        }
+        val fields = json.toMutableMap()
+        // v1 → v2: add themeMode field
+        if (fromVersion < 2) fields["themeMode"] = JsonPrimitive("System")
+        // v2 → v3: rename "userName" → "userDisplayName"
+        if (fromVersion < 3) fields.remove("userName")?.let { fields["userDisplayName"] = it }
+        return JsonObject(fields)
     }
+
+    override fun decodeMigrated(json: JsonObject): AppState =
+        Json.decodeFromJsonElement(AppState.serializer(), json)
 }
+
+initialState(AppState.serializer(), migration) { AppState() }
 ```
 
-**Quick migrations** (no explicit handler needed): added fields with defaults and removed fields are handled automatically — use `ignoreUnknownKeys` + `coerceInputValues` in your serializer. **Explicit migrations** are only needed for renamed fields, retyped fields, or complex transformations.
+**Quick migrations** (no explicit handler needed): added fields with defaults and removed fields are handled automatically. **Explicit migrations** are only needed for renamed fields, retyped fields, or complex transformations.
 
 ---
 
@@ -561,7 +700,7 @@ class MyViewModel(context: KoogComposeContext<MyState>, executor: PromptExecutor
     val session = phaseSession(context, executor) {
         sessionId = "my_session"
         scope = viewModelScope
-        store = RoomSessionStore(db.sessionDao())  // optional
+        store = KoogRoomSession.create<MyState>(getDatabaseBuilder(androidContext))  // optional
     }
 }
 ```
@@ -738,7 +877,7 @@ Run tests without an emulator:
 |---|---|
 | `koog-compose-core` | DSL, agent runtime, phase engine — **required** |
 | `koog-compose-ui` | Material 3 chat UI components |
-| `koog-compose-device` | Android device tools (GPS, alarms, WorkManager) |
+| `koog-compose-device` | Android device tools (GPS, reminders, WorkManager, notifications) |
 | `koog-compose-mediapipe` | On-device model providers (LiteRT-LM, Apple FMs) |
 | `koog-compose-testing` | Deterministic fake executor + test assertions |
 | `koog-compose-session-room` | Room-backed session persistence |

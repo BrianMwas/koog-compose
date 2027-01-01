@@ -124,7 +124,13 @@ class SessionRunnerResumeAtTest {
             override val isRunning = kotlinx.coroutines.flow.MutableStateFlow(false)
             override val error = kotlinx.coroutines.flow.MutableStateFlow<Throwable?>(null)
             override val responseStream = kotlinx.coroutines.flow.flow<Nothing> { }
+            override val events = kotlinx.coroutines.flow.MutableSharedFlow<io.github.koogcompose.event.KoogEvent>()
+            override val messages = kotlinx.coroutines.flow.MutableStateFlow(emptyList<ChatMessage>())
+            override val inProgressMessage = kotlinx.coroutines.flow.MutableStateFlow<ChatMessage?>(null)
+            override var onFinish: ((FinishReason, ChatMessage?) -> Unit)? = null
             override fun send(userMessage: String) {}
+            override fun cancel() {}
+            override fun regenerate() {}
             override fun reset() {}
         }
 
